@@ -165,9 +165,9 @@ void av2_find_best_ref_mvs_from_stack(
 // Fast Hadamard transform + quantization RD estimation for a single 8x8,
 // 16x16, or 32x32 transform sub-block when primary_tx_type == DCT_DCT, or
 // pixel-domain deadzone quantization when primary_tx_type == IDTX.
-void av2_block_yrd(const AV2_COMP *cpi, MACROBLOCK *x, RD_STATS *rd_stats,
-                   int *skippable, BLOCK_SIZE bsize, TX_SIZE tx_size,
-                   PRIMARY_TX_TYPE primary_tx_type) {
+void av2_block_yrd_nonrd(const AV2_COMP *cpi, MACROBLOCK *x, RD_STATS *rd_stats,
+                         int *skippable, BLOCK_SIZE bsize, TX_SIZE tx_size,
+                         PRIMARY_TX_TYPE primary_tx_type, bool reuse_src_diff) {
   MACROBLOCKD *const xd = &x->e_mbd;
   const MB_MODE_INFO *const mbmi = xd->mi[0];
   struct macroblock_plane *const p = &x->plane[AVM_PLANE_Y];
@@ -250,8 +250,10 @@ void av2_block_yrd(const AV2_COMP *cpi, MACROBLOCK *x, RD_STATS *rd_stats,
   }
 
   int16_t *const src_diff = p->src_diff;
-  avm_highbd_subtract_block(bh, bw, src_diff, bw, p->src.buf, p->src.stride,
-                            pd->dst.buf, pd->dst.stride, xd->bd);
+  if (!reuse_src_diff) {
+    avm_highbd_subtract_block(bh, bw, src_diff, bw, p->src.buf, p->src.stride,
+                              pd->dst.buf, pd->dst.stride, xd->bd);
+  }
 
   const int step_w = max_tx_w;
   const int step_h = max_tx_h;
@@ -260,10 +262,9 @@ void av2_block_yrd(const AV2_COMP *cpi, MACROBLOCK *x, RD_STATS *rd_stats,
   const int log_scale = av2_get_tx_scale(tx_size);
   const int pix_num = max_tx_w * max_tx_h;
   const SCAN_ORDER *const scan_order = &av2_default_scan_orders[tx_size];
+  const int tx_shift = 2 * (MAX_TX_SCALE - log_scale);
 
   DECLARE_ALIGNED(32, tran_low_t, coeff_buf[32 * 32]);
-  DECLARE_ALIGNED(32, tran_low_t, qcoeff_buf[32 * 32]);
-  DECLARE_ALIGNED(32, tran_low_t, dqcoeff_buf[32 * 32]);
 
   int64_t total_dist = 0;
   int64_t total_sse = 0;
@@ -277,44 +278,50 @@ void av2_block_yrd(const AV2_COMP *cpi, MACROBLOCK *x, RD_STATS *rd_stats,
       const int blk_c = c >> MI_SIZE_LOG2;
       const int16_t *const block_diff = src_diff + r * bw + c;
       uint16_t eob = 0;
+      int sub_satd = 0;
       int64_t this_sse = 0;
       int64_t this_dist = 0;
 
-      if (primary_tx_type == IDTX) {
-        // Identity transform: scale pixel residuals by sqrt(N) in Q3 domain
-        // (factor = 1 << (3 - log_scale)) before quantization. Multiply rather
-        // than left-shifting signed residuals to avoid undefined behavior on
-        // negative values.
-        const int idtx_scale = 1 << (3 - log_scale);
-        for (int idx_r = 0; idx_r < step_h; ++idx_r) {
-          for (int idx_c = 0; idx_c < step_w; ++idx_c) {
-            coeff_buf[idx_r * step_w + idx_c] =
-                (tran_low_t)block_diff[idx_r * bw + idx_c] * idtx_scale;
-          }
-        }
-      } else if (tx_size == TX_8X8) {
-        avm_highbd_hadamard_8x8(block_diff, bw, coeff_buf);
-      } else if (tx_size == TX_16X16) {
-        avm_highbd_hadamard_16x16(block_diff, bw, coeff_buf);
+      if (primary_tx_type == DCT_DCT && xd->bd == 8 && tx_size == TX_8X8) {
+        av2_highbd_hadamard_8x8_quantize_fp_yrd(
+            block_diff, bw, p->round_fp_QTX, p->quant_fp_QTX, p->dequant_QTX,
+            scan_order->iscan, /*compute_sse=*/1, &eob, &sub_satd, &this_dist,
+            &this_sse);
+      } else if (primary_tx_type == DCT_DCT && xd->bd == 8 &&
+                 tx_size == TX_16X16) {
+        av2_highbd_hadamard_16x16_quantize_fp_yrd(
+            block_diff, bw, p->round_fp_QTX, p->quant_fp_QTX, p->dequant_QTX,
+            scan_order->iscan, /*compute_sse=*/1, &eob, &sub_satd, &this_dist,
+            &this_sse);
       } else {
-        assert(tx_size == TX_32X32);
-        avm_highbd_hadamard_32x32(block_diff, bw, coeff_buf);
-      }
+        if (primary_tx_type == IDTX) {
+          const int idtx_scale = 1 << (3 - log_scale);
+          for (int idx_r = 0; idx_r < step_h; ++idx_r) {
+            for (int idx_c = 0; idx_c < step_w; ++idx_c) {
+              coeff_buf[idx_r * step_w + idx_c] =
+                  (tran_low_t)block_diff[idx_r * bw + idx_c] * idtx_scale;
+            }
+          }
+        } else if (tx_size == TX_8X8) {
+          avm_highbd_hadamard_8x8(block_diff, bw, coeff_buf);
+        } else if (tx_size == TX_16X16) {
+          avm_highbd_hadamard_16x16(block_diff, bw, coeff_buf);
+        } else {
+          assert(tx_size == TX_32X32);
+          avm_highbd_hadamard_32x32(block_diff, bw, coeff_buf);
+        }
 
-      av2_highbd_quantize_fp(
-          0, coeff_buf, pix_num, p->zbin_QTX, p->round_fp_QTX, p->quant_fp_QTX,
-          p->quant_shift_QTX, qcoeff_buf, dqcoeff_buf, p->dequant_QTX, &eob,
-          scan_order->scan, scan_order->iscan, log_scale);
+        av2_highbd_quantize_fp_yrd(
+            coeff_buf, pix_num, p->round_fp_QTX, p->quant_fp_QTX,
+            p->dequant_QTX, scan_order->iscan, log_scale, xd->bd,
+            /*compute_sse=*/1, &eob, &sub_satd, &this_dist, &this_sse);
+      }
 
       eob_cost += get_msb(eob + 1);
       int sub_skip = 1;
-      this_dist = av2_highbd_block_error(coeff_buf, dqcoeff_buf, pix_num,
-                                         &this_sse, xd->bd);
       if (eob == 0) {
         this_dist = this_sse;
       } else {
-        const int sub_satd =
-            (eob == 1) ? abs(qcoeff_buf[0]) : avm_satd(qcoeff_buf, pix_num);
         total_satd += sub_satd;
         all_skip = 0;
         sub_skip = 0;
@@ -331,7 +338,6 @@ void av2_block_yrd(const AV2_COMP *cpi, MACROBLOCK *x, RD_STATS *rd_stats,
 
       // Convert transform-domain error (Q3^2 for 8x8/16x16, Q2^2 for 32x32)
       // to pixel-domain distortion units (Q2^2 = 16x SSE).
-      const int tx_shift = 2 * (MAX_TX_SCALE - log_scale);
       if (tx_shift > 0) {
         this_dist >>= tx_shift;
         this_sse >>= tx_shift;
@@ -371,4 +377,10 @@ void av2_block_yrd(const AV2_COMP *cpi, MACROBLOCK *x, RD_STATS *rd_stats,
     }
   }
   rd_stats->rdcost = RDCOST(x->rdmult, rd_stats->rate, rd_stats->dist);
+}
+void av2_block_yrd(const AV2_COMP *cpi, MACROBLOCK *x, RD_STATS *rd_stats,
+                   int *skippable, BLOCK_SIZE bsize, TX_SIZE tx_size,
+                   PRIMARY_TX_TYPE primary_tx_type) {
+  av2_block_yrd_nonrd(cpi, x, rd_stats, skippable, bsize, tx_size,
+                      primary_tx_type, /*reuse_src_diff=*/false);
 }

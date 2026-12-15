@@ -306,15 +306,21 @@ static void encode_superblock(const AV2_COMP *const cpi, TileDataEnc *tile_data,
                            &mbmi->chroma_ref_info);
     }
     int start_plane = 0;
+    if (x->reuse_inter_pred_y) {
+      start_plane = 1;
+      x->reuse_inter_pred_y = 0;
+    }
     // set the buf to access the neighboring samples for bawp
     struct macroblockd_plane *p = xd->plane;
     const BUFFER_SET orig_dst = {
       { p[0].dst.buf, p[1].dst.buf, p[2].dst.buf },
       { p[0].dst.stride, p[1].dst.stride, p[2].dst.stride },
     };
-    av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, &orig_dst, bsize,
-                                  start_plane, av2_num_planes(cm) - 1,
-                                  x->tip_unit_hooks);
+    if (start_plane < av2_num_planes(cm)) {
+      av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, &orig_dst, bsize,
+                                    start_plane, av2_num_planes(cm) - 1,
+                                    x->tip_unit_hooks);
+    }
 
 #if CONFIG_MISMATCH_DEBUG
     if (dry_run == OUTPUT_ENABLED) {
@@ -741,6 +747,7 @@ static void pick_sb_modes(AV2_COMP *const cpi, ThreadData *td,
   for (i = 0; i < 2; ++i) pd[i].color_index_map = ctx->color_index_map[i];
 
   ctx->skippable = 0;
+  x->reuse_inter_pred_y = 0;
   // Set to zero to make sure we do not use the previous encoded frame stats
   mbmi->skip_txfm[xd->tree_type == CHROMA_PART] = 0;
   // Reset skip mode flag.
@@ -2740,6 +2747,7 @@ static bool pick_none_block_nonrd_chroma(
        inter_chroma_residual_needs_split(cpi, x, mi_row, mi_col, bsize));
   if (!do_split) {
     if (!xd->lossless[mbmi->segment_id] && x->deferred_cctx_rdmult_nonrd >= 0) {
+      x->reuse_inter_pred_y = 0;
       const int orig_rdmult = x->rdmult;
       x->rdmult = x->deferred_cctx_rdmult_nonrd;
       av2_select_cctx_for_winner_nonrd(cpi, x, bsize, ctx_none);
@@ -2756,6 +2764,7 @@ static bool pick_none_block_nonrd_chroma(
     xd->ref_mv_bank = saved_mv_bank;
   }
   x->force_zeromv_skip_for_sb_nonrd = 0;
+  x->reuse_inter_pred_y = 0;
   return true;
 }
 

@@ -272,6 +272,86 @@ void av2_highbd_quantize_fp_c(const int use_tcq_deadzone_boost,
                               scan, iscan, NULL, NULL, log_scale);
 }
 
+void av2_highbd_quantize_fp_yrd_c(
+    const tran_low_t *coeff_ptr, intptr_t n_coeffs, const int32_t *round_ptr,
+    const int32_t *quant_ptr, const int32_t *dequant_ptr, const int16_t *iscan,
+    int log_scale, int bd, int compute_sse, uint16_t *eob_ptr, int *satd_ptr,
+    int64_t *dist_ptr, int64_t *sse_ptr) {
+  const int q_shift = 16 - log_scale + QUANT_FP_BITS;
+  const int log_scaled_round_arr[2] = {
+    ROUND_POWER_OF_TWO(round_ptr[0], log_scale),
+    ROUND_POWER_OF_TWO(round_ptr[1], log_scale),
+  };
+  int eob = 0;
+  int satd = 0;
+  int64_t error = 0;
+  int64_t sqcoeff = 0;
+  for (intptr_t i = 0; i < n_coeffs; ++i) {
+    const int coeff = coeff_ptr[i];
+    const int rc01 = (i != 0);
+    const int abs_coeff = abs(coeff);
+    const int64_t coeff_sq = (int64_t)abs_coeff * abs_coeff;
+    if (compute_sse) sqcoeff += coeff_sq;
+    if (((tran_high_t)abs_coeff << (1 + log_scale + QUANT_TABLE_BITS)) >=
+        (tran_high_t)dequant_ptr[rc01]) {
+      const int64_t tmp = (int64_t)abs_coeff + log_scaled_round_arr[rc01];
+      const int abs_qcoeff = (int)((tmp * quant_ptr[rc01]) >> q_shift);
+      if (abs_qcoeff) {
+        satd += abs_qcoeff;
+        const int cand_eob = iscan[i] + 1;
+        if (cand_eob > eob) eob = cand_eob;
+      }
+      const tran_low_t abs_dqcoeff =
+          (tran_low_t)ROUND_POWER_OF_TWO_64(
+              (tran_high_t)abs_qcoeff * dequant_ptr[rc01], QUANT_TABLE_BITS) >>
+          log_scale;
+      const int64_t diff = (int64_t)abs_coeff - abs_dqcoeff;
+      if (compute_sse) {
+        error += diff * diff;
+      } else if (abs_dqcoeff) {
+        error += diff * diff - coeff_sq;
+      }
+    } else if (compute_sse) {
+      error += coeff_sq;
+    }
+  }
+  *eob_ptr = (uint16_t)eob;
+  *satd_ptr = satd;
+  if (compute_sse) {
+    const int shift = 2 * (bd - 8);
+    const int rounding = shift > 0 ? (1 << (shift - 1)) : 0;
+    *dist_ptr = (error + rounding) >> shift;
+    *sse_ptr = (sqcoeff + rounding) >> shift;
+  } else {
+    *dist_ptr = error;
+    *sse_ptr = 0;
+  }
+}
+
+void av2_highbd_hadamard_8x8_quantize_fp_yrd_c(
+    const int16_t *src_diff, ptrdiff_t src_stride, const int32_t *round_ptr,
+    const int32_t *quant_ptr, const int32_t *dequant_ptr, const int16_t *iscan,
+    int compute_sse, uint16_t *eob_ptr, int *satd_ptr, int64_t *dist_ptr,
+    int64_t *sse_ptr) {
+  DECLARE_ALIGNED(32, tran_low_t, coeff_buf[64]);
+  avm_highbd_hadamard_8x8(src_diff, src_stride, coeff_buf);
+  av2_highbd_quantize_fp_yrd(coeff_buf, 64, round_ptr, quant_ptr, dequant_ptr,
+                             iscan, /*log_scale=*/0, /*bd=*/8, compute_sse,
+                             eob_ptr, satd_ptr, dist_ptr, sse_ptr);
+}
+
+void av2_highbd_hadamard_16x16_quantize_fp_yrd_c(
+    const int16_t *src_diff, ptrdiff_t src_stride, const int32_t *round_ptr,
+    const int32_t *quant_ptr, const int32_t *dequant_ptr, const int16_t *iscan,
+    int compute_sse, uint16_t *eob_ptr, int *satd_ptr, int64_t *dist_ptr,
+    int64_t *sse_ptr) {
+  DECLARE_ALIGNED(32, tran_low_t, coeff_buf[256]);
+  avm_highbd_hadamard_16x16(src_diff, src_stride, coeff_buf);
+  av2_highbd_quantize_fp_yrd(coeff_buf, 256, round_ptr, quant_ptr, dequant_ptr,
+                             iscan, /*log_scale=*/0, /*bd=*/8, compute_sse,
+                             eob_ptr, satd_ptr, dist_ptr, sse_ptr);
+}
+
 static void invert_quant(int32_t *quant, int32_t *shift, int d) {
   uint32_t t;
   int l;
@@ -411,6 +491,29 @@ void av2_init_quantizer(SequenceHeader *seq_params,
                       seq_params->base_uv_ac_delta_q, quants, dequants);
 }
 
+static INLINE void update_plane_qmatrices(const CommonQuantParams *quant_params,
+                                          MACROBLOCKD *xd, int plane,
+                                          int segment_id, int qmlevel,
+                                          int qmlevel0) {
+  const qm_val_t **const seg_qm = xd->plane[plane].seg_qmatrix[segment_id];
+  const qm_val_t **const seg_iqm = xd->plane[plane].seg_iqmatrix[segment_id];
+  if (seg_qm[TX_4X4] == quant_params->gqmatrix[qmlevel][plane][TX_4X4] &&
+      seg_iqm[TX_4X4] == quant_params->giqmatrix[qmlevel][plane][TX_4X4] &&
+      seg_qm[TX_16X16] == quant_params->gqmatrix[qmlevel0][plane][TX_16X16] &&
+      seg_iqm[TX_16X16] == quant_params->giqmatrix[qmlevel0][plane][TX_16X16]) {
+    return;
+  }
+  for (int j = 0; j < TX_SIZES_ALL; ++j) {
+    if (j > TX_8X8 && j != TX_4X8 && j != TX_8X4) {
+      seg_qm[j] = quant_params->gqmatrix[qmlevel0][plane][j];
+      seg_iqm[j] = quant_params->giqmatrix[qmlevel0][plane][j];
+    } else {
+      seg_qm[j] = quant_params->gqmatrix[qmlevel][plane][j];
+      seg_iqm[j] = quant_params->giqmatrix[qmlevel][plane][j];
+    }
+  }
+}
+
 void av2_init_plane_quantizers(const AV2_COMP *cpi, MACROBLOCK *x,
                                int segment_id) {
   const AV2_COMMON *const cm = &cpi->common;
@@ -449,19 +552,8 @@ void av2_init_plane_quantizers(const AV2_COMP *cpi, MACROBLOCK *x,
       use_qmatrix ? quant_params->qm_y[qm_index] : NUM_QM_LEVELS - 1;
   const int qmlevel_y0 =
       use_qmatrix ? quant_params->qm_y[0] : NUM_QM_LEVELS - 1;
-  for (int j = 0; j < TX_SIZES_ALL; ++j) {
-    if (j > TX_8X8 && j != TX_4X8 && j != TX_8X4) {
-      xd->plane[0].seg_qmatrix[segment_id][j] =
-          quant_params->gqmatrix[qmlevel_y0][0][j];
-      xd->plane[0].seg_iqmatrix[segment_id][j] =
-          quant_params->giqmatrix[qmlevel_y0][0][j];
-    } else {
-      xd->plane[0].seg_qmatrix[segment_id][j] =
-          quant_params->gqmatrix[qmlevel_y][0][j];
-      xd->plane[0].seg_iqmatrix[segment_id][j] =
-          quant_params->giqmatrix[qmlevel_y][0][j];
-    }
-  }
+  update_plane_qmatrices(quant_params, xd, 0, segment_id, qmlevel_y,
+                         qmlevel_y0);
   // U
   x->plane[1].quant_QTX = quants->u_quant[qindex];
   x->plane[1].quant_fp_QTX = quants->u_quant_fp[qindex];
@@ -474,19 +566,8 @@ void av2_init_plane_quantizers(const AV2_COMP *cpi, MACROBLOCK *x,
       use_qmatrix ? quant_params->qm_u[qm_index] : NUM_QM_LEVELS - 1;
   const int qmlevel_u0 =
       use_qmatrix ? quant_params->qm_u[0] : NUM_QM_LEVELS - 1;
-  for (int j = 0; j < TX_SIZES_ALL; ++j) {
-    if (j > TX_8X8 && j != TX_4X8 && j != TX_8X4) {
-      xd->plane[1].seg_qmatrix[segment_id][j] =
-          quant_params->gqmatrix[qmlevel_u0][1][j];
-      xd->plane[1].seg_iqmatrix[segment_id][j] =
-          quant_params->giqmatrix[qmlevel_u0][1][j];
-    } else {
-      xd->plane[1].seg_qmatrix[segment_id][j] =
-          quant_params->gqmatrix[qmlevel_u][1][j];
-      xd->plane[1].seg_iqmatrix[segment_id][j] =
-          quant_params->giqmatrix[qmlevel_u][1][j];
-    }
-  }
+  update_plane_qmatrices(quant_params, xd, 1, segment_id, qmlevel_u,
+                         qmlevel_u0);
   // V
   x->plane[2].quant_QTX = quants->v_quant[qindex];
   x->plane[2].quant_fp_QTX = quants->v_quant_fp[qindex];
@@ -499,19 +580,8 @@ void av2_init_plane_quantizers(const AV2_COMP *cpi, MACROBLOCK *x,
       use_qmatrix ? quant_params->qm_v[qm_index] : NUM_QM_LEVELS - 1;
   const int qmlevel_v0 =
       use_qmatrix ? quant_params->qm_v[0] : NUM_QM_LEVELS - 1;
-  for (int j = 0; j < TX_SIZES_ALL; ++j) {
-    if (j > TX_8X8 && j != TX_4X8 && j != TX_8X4) {
-      xd->plane[2].seg_qmatrix[segment_id][j] =
-          quant_params->gqmatrix[qmlevel_v0][2][j];
-      xd->plane[2].seg_iqmatrix[segment_id][j] =
-          quant_params->giqmatrix[qmlevel_v0][2][j];
-    } else {
-      xd->plane[2].seg_qmatrix[segment_id][j] =
-          quant_params->gqmatrix[qmlevel_v][2][j];
-      xd->plane[2].seg_iqmatrix[segment_id][j] =
-          quant_params->giqmatrix[qmlevel_v][2][j];
-    }
-  }
+  update_plane_qmatrices(quant_params, xd, 2, segment_id, qmlevel_v,
+                         qmlevel_v0);
   x->seg_skip_block = segfeature_active(&cm->seg, segment_id, SEG_LVL_SKIP);
   x->qindex = qindex;
   get_qindex_with_offsets(cm, x->qindex, xd->mi[0]->final_qindex_dc,
