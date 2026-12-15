@@ -120,41 +120,89 @@ static uint64_t search_one(int *lev, int nb_strengths,
 static uint64_t search_one_dual(int *lev0, int *lev1, int nb_strengths,
                                 uint64_t (**mse)[TOTAL_STRENGTHS], int sb_count,
                                 CDEF_PICK_METHOD pick_method) {
-  uint64_t tot_mse[TOTAL_STRENGTHS][TOTAL_STRENGTHS];
-  int i, j;
+  const int total_strengths = nb_cdef_strengths[pick_method];
   uint64_t best_tot_mse = (uint64_t)1 << 63;
   int best_id0 = 0;
   int best_id1 = 0;
-  const int total_strengths = nb_cdef_strengths[pick_method];
-  memset(tot_mse, 0, sizeof(tot_mse));
-  for (i = 0; i < sb_count; i++) {
-    int gi;
+
+  if (nb_strengths == 0) {
+    uint64_t tot0[TOTAL_STRENGTHS];
+    uint64_t tot1[TOTAL_STRENGTHS];
+    memset(tot0, 0, total_strengths * sizeof(tot0[0]));
+    memset(tot1, 0, total_strengths * sizeof(tot1[0]));
+    for (int i = 0; i < sb_count; ++i) {
+      const uint64_t *const m0 = mse[0][i];
+      const uint64_t *const m1 = mse[1][i];
+      for (int j = 0; j < total_strengths; ++j) {
+        tot0[j] += m0[j];
+        tot1[j] += m1[j];
+      }
+    }
+    uint64_t best0 = UINT64_MAX;
+    uint64_t best1 = UINT64_MAX;
+    for (int j = 0; j < total_strengths; ++j) {
+      if (tot0[j] < best0) {
+        best0 = tot0[j];
+        best_id0 = j;
+      }
+      if (tot1[j] < best1) {
+        best1 = tot1[j];
+        best_id1 = j;
+      }
+    }
+    const uint64_t sum = best0 + best1;
+    if (sum < best_tot_mse) {
+      best_tot_mse = sum;
+    } else {
+      best_id0 = 0;
+      best_id1 = 0;
+    }
+    lev0[0] = best_id0;
+    lev1[0] = best_id1;
+    return best_tot_mse;
+  }
+
+  uint64_t tot_mse[TOTAL_STRENGTHS * TOTAL_STRENGTHS];
+  uint64_t const_add[TOTAL_STRENGTHS];
+  memset(tot_mse, 0,
+         (size_t)total_strengths * total_strengths * sizeof(tot_mse[0]));
+  memset(const_add, 0, total_strengths * sizeof(const_add[0]));
+  for (int i = 0; i < sb_count; ++i) {
+    const uint64_t *const m0_row = mse[0][i];
+    const uint64_t *const m1_row = mse[1][i];
     uint64_t best_mse = (uint64_t)1 << 63;
     /* Find best mse among already selected options. */
-    for (gi = 0; gi < nb_strengths; gi++) {
-      uint64_t curr = mse[0][i][lev0[gi]];
-      curr += mse[1][i][lev1[gi]];
+    for (int gi = 0; gi < nb_strengths; ++gi) {
+      const uint64_t curr = m0_row[lev0[gi]] + m1_row[lev1[gi]];
       if (curr < best_mse) {
         best_mse = curr;
       }
     }
-    /* Find best mse when adding each possible new option. */
-    for (j = 0; j < total_strengths; j++) {
-      int k;
-      for (k = 0; k < total_strengths; k++) {
-        uint64_t best = best_mse;
-        uint64_t curr = mse[0][i][j];
-        curr += mse[1][i][k];
-        if (curr < best) best = curr;
-        tot_mse[j][k] += best;
+    /* Find best mse when adding each possible new option.
+       min(m0 + m1[k], best_mse) == best_mse when m0 >= best_mse, and
+       m0 + min(m1[k], best_mse - m0) otherwise. */
+    for (int j = 0; j < total_strengths; ++j) {
+      const uint64_t m0 = m0_row[j];
+      if (m0 >= best_mse) {
+        const_add[j] += best_mse;
+        continue;
+      }
+      const_add[j] += m0;
+      const uint64_t rem = best_mse - m0;
+      uint64_t *const tot_row = tot_mse + j * total_strengths;
+      for (int k = 0; k < total_strengths; ++k) {
+        const uint64_t m1 = m1_row[k];
+        tot_row[k] += (m1 < rem) ? m1 : rem;
       }
     }
   }
-  for (j = 0; j < total_strengths; j++) {
-    int k;
-    for (k = 0; k < total_strengths; k++) {
-      if (tot_mse[j][k] < best_tot_mse) {
-        best_tot_mse = tot_mse[j][k];
+  for (int j = 0; j < total_strengths; ++j) {
+    const uint64_t base = const_add[j];
+    const uint64_t *const tot_row = tot_mse + j * total_strengths;
+    for (int k = 0; k < total_strengths; ++k) {
+      const uint64_t val = base + tot_row[k];
+      if (val < best_tot_mse) {
+        best_tot_mse = val;
         best_id0 = j;
         best_id1 = k;
       }
@@ -192,30 +240,52 @@ static uint64_t joint_strength_search(int *best_lev, int nb_strengths,
   return best_tot_mse;
 }
 
-/* Search for the set of luma+chroma strengths that minimizes mse. */
-static uint64_t joint_strength_search_dual(int *best_lev0, int *best_lev1,
-                                           int nb_strengths,
-                                           uint64_t (**mse)[TOTAL_STRENGTHS],
-                                           int sb_count,
-                                           CDEF_PICK_METHOD pick_method) {
-  uint64_t best_tot_mse;
-  int i;
-  best_tot_mse = (uint64_t)1 << 63;
-  /* Greedy search: add one strength options at a time. */
-  for (i = 0; i < nb_strengths; i++) {
-    best_tot_mse =
-        search_one_dual(best_lev0, best_lev1, i, mse, sb_count, pick_method);
+/* Refine a precomputed greedy set of luma+chroma strengths by reconsidering
+   each already-selected option. Early-exits once a full rotation makes no
+   changes and rotates to match the exact iteration count. */
+static uint64_t joint_strength_search_dual(
+    int *best_lev0, int *best_lev1, int nb_strengths, const int *greedy_lev0,
+    const int *greedy_lev1, uint64_t greedy_tot_mse,
+    uint64_t (**mse)[TOTAL_STRENGTHS], int sb_count,
+    CDEF_PICK_METHOD pick_method) {
+  memcpy(best_lev0, greedy_lev0, nb_strengths * sizeof(best_lev0[0]));
+  memcpy(best_lev1, greedy_lev1, nb_strengths * sizeof(best_lev1[0]));
+  if (nb_strengths <= 1) {
+    return greedy_tot_mse;
   }
-  /* Trying to refine the greedy search by reconsidering each
-     already-selected option. */
-  for (i = 0; i < 4 * nb_strengths; i++) {
-    int j;
-    for (j = 0; j < nb_strengths - 1; j++) {
+  uint64_t best_tot_mse = greedy_tot_mse;
+  const int max_iters = 4 * nb_strengths;
+  int unchanged = 0;
+  for (int i = 0; i < max_iters; ++i) {
+    const int old0 = best_lev0[0];
+    const int old1 = best_lev1[0];
+    for (int j = 0; j < nb_strengths - 1; ++j) {
       best_lev0[j] = best_lev0[j + 1];
       best_lev1[j] = best_lev1[j + 1];
     }
     best_tot_mse = search_one_dual(best_lev0, best_lev1, nb_strengths - 1, mse,
                                    sb_count, pick_method);
+    if (best_lev0[nb_strengths - 1] == old0 &&
+        best_lev1[nb_strengths - 1] == old1) {
+      ++unchanged;
+      if (unchanged == nb_strengths) {
+        const int rem = (max_iters - 1 - i) % nb_strengths;
+        if (rem > 0) {
+          int tmp0[CDEF_MAX_STRENGTHS];
+          int tmp1[CDEF_MAX_STRENGTHS];
+          for (int j = 0; j < nb_strengths; ++j) {
+            const int src = (j + rem) % nb_strengths;
+            tmp0[j] = best_lev0[src];
+            tmp1[j] = best_lev1[src];
+          }
+          memcpy(best_lev0, tmp0, nb_strengths * sizeof(best_lev0[0]));
+          memcpy(best_lev1, tmp1, nb_strengths * sizeof(best_lev1[0]));
+        }
+        break;
+      }
+    } else {
+      unchanged = 0;
+    }
   }
   return best_tot_mse;
 }
@@ -246,6 +316,39 @@ static INLINE void init_src_params(int *src_stride, int *width, int *height,
   *height = block_size_high[bsize];
   *width_log2 = MI_SIZE_LOG2 + mi_size_wide_log2[bsize];
   *height_log2 = MI_SIZE_LOG2 + mi_size_high_log2[bsize];
+}
+
+static INLINE void fill_cdef_rect(uint16_t *dst, int dstride, int v, int h,
+                                  uint16_t val) {
+  for (int i = 0; i < v; ++i) {
+    uint16_t *const row = dst + i * dstride;
+    for (int j = 0; j < h; ++j) row[j] = val;
+  }
+}
+
+/* Compute unfiltered MSE directly from the CDEF input window without
+   copying each sub-block into tmp_dst. */
+static uint64_t compute_cdef_dist_unfiltered_highbd(
+    void *dst, int dstride, uint16_t *in, int in_stride, cdef_list *dlist,
+    int cdef_count, BLOCK_SIZE bsize, int coeff_shift, int row, int col) {
+  assert(bsize == BLOCK_4X4 || bsize == BLOCK_4X8 || bsize == BLOCK_8X4 ||
+         bsize == BLOCK_8X8);
+  uint64_t sum = 0;
+  uint16_t *const dst16 = (uint16_t *)dst;
+  uint16_t *const dst_buff = &dst16[row * dstride + col];
+  int src_stride, width, height, width_log2, height_log2;
+  init_src_params(&src_stride, &width, &height, &width_log2, &height_log2,
+                  bsize);
+  (void)src_stride;
+  for (int bi = 0; bi < cdef_count; ++bi) {
+    const int by = dlist[bi].by;
+    const int bx = dlist[bi].bx;
+    sum += avm_mse_wxh_16bit_highbd(
+        &dst_buff[(by << height_log2) * dstride + (bx << width_log2)], dstride,
+        &in[(by << height_log2) * in_stride + (bx << width_log2)], in_stride,
+        width, height);
+  }
+  return sum >> (2 * coeff_shift);
 }
 
 /* Compute MSE only on the blocks we filtered. */
@@ -495,12 +598,20 @@ static void cdef_search_filter_block(const CdefSearchCtx *ctx,
   const int cdef_count = av2_cdef_compute_sb_list(
       cm, mi_params, fbr * MI_SIZE_64X64, fbc * MI_SIZE_64X64, scratch->dlist,
       job->bs, ctx->num_planes);
+  if (cdef_count == 0) {
+    memset(ctx->mse[0][job_idx], 0,
+           ctx->total_strengths * sizeof(ctx->mse[0][job_idx][0]));
+    if (ctx->num_planes > 1) {
+      memset(ctx->mse[1][job_idx], 0,
+             ctx->total_strengths * sizeof(ctx->mse[1][job_idx][0]));
+    }
+    return;
+  }
 
   const int yoff = CDEF_VBORDER * (fbr != 0);
   const int xoff = CDEF_HBORDER * (fbc != 0);
   int dirinit = 0;
   for (int pli = 0; pli < ctx->num_planes; pli++) {
-    for (int i = 0; i < CDEF_INBUF_SIZE; i++) inbuf[i] = CDEF_VERY_LARGE;
     /* We avoid filtering the pixels for which some of the pixels to
        average are outside the frame. We could change the filter instead,
        but it would add special cases for any future vectorization. */
@@ -510,6 +621,32 @@ static void cdef_search_filter_block(const CdefSearchCtx *ctx,
                       CDEF_HBORDER * (fbc + job->hb_step < nhfb) + xoff;
     const int row = fbr * MI_SIZE_64X64 << ctx->mi_high_l2[pli];
     const int col = fbc * MI_SIZE_64X64 << ctx->mi_wide_l2[pli];
+    // Fill only the outer border pixels of the active filter window that will
+    // not be overwritten by copy_sb16_16_highbd(). dlist covers 8x8 luma
+    // blocks (2x2 MI), so odd nvb/nhb rounds up by 1 MI.
+    const int total_h =
+        (((nvb + 1) & ~1) << ctx->mi_high_l2[pli]) + 2 * CDEF_VBORDER;
+    const int total_w =
+        (((nhb + 1) & ~1) << ctx->mi_wide_l2[pli]) + 2 * CDEF_HBORDER;
+    const int copy_r0 = CDEF_VBORDER - yoff;
+    const int copy_r1 = copy_r0 + ysize;
+    const int copy_c0 = CDEF_HBORDER - xoff;
+    const int copy_c1 = copy_c0 + xsize;
+    if (copy_r0 > 0) {
+      fill_cdef_rect(inbuf, CDEF_BSTRIDE, copy_r0, total_w, CDEF_VERY_LARGE);
+    }
+    if (copy_r1 < total_h) {
+      fill_cdef_rect(inbuf + copy_r1 * CDEF_BSTRIDE, CDEF_BSTRIDE,
+                     total_h - copy_r1, total_w, CDEF_VERY_LARGE);
+    }
+    if (copy_c0 > 0) {
+      fill_cdef_rect(inbuf + copy_r0 * CDEF_BSTRIDE, CDEF_BSTRIDE, ysize,
+                     copy_c0, CDEF_VERY_LARGE);
+    }
+    if (copy_c1 < total_w) {
+      fill_cdef_rect(inbuf + copy_r0 * CDEF_BSTRIDE + copy_c1, CDEF_BSTRIDE,
+                     ysize, total_w - copy_c1, CDEF_VERY_LARGE);
+    }
     // The input window does not depend on the strength, and
     // av2_cdef_filter_fb() does not modify 'in', so copy it only once.
     copy_sb16_16_highbd(&in[(-yoff * CDEF_BSTRIDE - xoff)], CDEF_BSTRIDE,
@@ -519,15 +656,23 @@ static void cdef_search_filter_block(const CdefSearchCtx *ctx,
       int pri_strength, sec_strength;
       get_cdef_filter_strengths(ctx->pick_method, &pri_strength, &sec_strength,
                                 gi);
-      av2_cdef_filter_fb(NULL, scratch->tmp_dst, CDEF_BSTRIDE, in,
-                         ctx->xdec[pli], ctx->ydec[pli], scratch->dir, &dirinit,
-                         scratch->var, pli, scratch->dlist, cdef_count,
-                         pri_strength, sec_strength + (sec_strength == 3),
-                         ctx->damping, ctx->coeff_shift);
-      const uint64_t curr_mse =
-          compute_cdef_dist_highbd(ctx->ref_buffer[pli], ctx->ref_stride[pli],
-                                   scratch->tmp_dst, scratch->dlist, cdef_count,
-                                   ctx->bsize[pli], ctx->coeff_shift, row, col);
+      uint64_t curr_mse;
+      if (pri_strength == 0 && sec_strength == 0) {
+        curr_mse = compute_cdef_dist_unfiltered_highbd(
+            ctx->ref_buffer[pli], ctx->ref_stride[pli], in, CDEF_BSTRIDE,
+            scratch->dlist, cdef_count, ctx->bsize[pli], ctx->coeff_shift, row,
+            col);
+      } else {
+        av2_cdef_filter_fb(
+            NULL, scratch->tmp_dst, CDEF_BSTRIDE, in, ctx->xdec[pli],
+            ctx->ydec[pli], scratch->dir, &dirinit, scratch->var, pli,
+            scratch->dlist, cdef_count, pri_strength,
+            sec_strength + (sec_strength == 3), ctx->damping, ctx->coeff_shift);
+        curr_mse = compute_cdef_dist_highbd(
+            ctx->ref_buffer[pli], ctx->ref_stride[pli], scratch->tmp_dst,
+            scratch->dlist, cdef_count, ctx->bsize[pli], ctx->coeff_shift, row,
+            col);
+      }
       if (gi == 0) {
         scratch->unfiltered_mse += curr_mse;
       }
@@ -755,13 +900,23 @@ void av2_cdef_search(const YV12_BUFFER_CONFIG *frame,
   uint64_t best_rd = UINT64_MAX;
   CdefInfo *const cdef_info = &cm->cdef_info;
   int best_cdef_on = 0;
+  int greedy_lev0[CDEF_MAX_STRENGTHS] = { 0 };
+  int greedy_lev1[CDEF_MAX_STRENGTHS] = { 0 };
+  uint64_t greedy_mse[CDEF_MAX_STRENGTHS] = { 0 };
+  if (num_planes > 1) {
+    for (int i = 0; i < 8; ++i) {
+      greedy_mse[i] = search_one_dual(greedy_lev0, greedy_lev1, i, mse,
+                                      sb_count, pick_method);
+    }
+  }
   for (int nb_strengths = 1; nb_strengths <= 8; nb_strengths++) {
     int best_lev0[CDEF_MAX_STRENGTHS];
     int best_lev1[CDEF_MAX_STRENGTHS] = { 0 };
     uint64_t tot_mse;
     if (num_planes > 1) {
-      tot_mse = joint_strength_search_dual(best_lev0, best_lev1, nb_strengths,
-                                           mse, sb_count, pick_method);
+      tot_mse = joint_strength_search_dual(
+          best_lev0, best_lev1, nb_strengths, greedy_lev0, greedy_lev1,
+          greedy_mse[nb_strengths - 1], mse, sb_count, pick_method);
     } else {
       tot_mse = joint_strength_search(best_lev0, nb_strengths, mse[0], sb_count,
                                       pick_method);
@@ -802,41 +957,35 @@ void av2_cdef_search(const YV12_BUFFER_CONFIG *frame,
     int rate_cost = av2_cost_literal(total_bits);
     if (is_cdef_on) {
       tot_mse = 0;
+      int cost_from_cdf[CDEF_STRENGTHS_NUM];
+      if (nb_strengths > 2) {
+        av2_cost_tokens_from_cdf(cost_from_cdf, cdef_cdf[nb_strengths - 3],
+                                 CDEF_STRENGTHS_NUM, NULL);
+      }
       for (int count_idx = 0; count_idx < sb_count; count_idx++) {
         uint64_t best_mse = UINT64_MAX;
         uint64_t best_rdo = UINT64_MAX;
         int best_sb_rate_cost = 0;
         int best_gi = 0;
-        int strength_index0_cost_from_cdf[CDEF_STRENGTH_INDEX0_CTX][2];
-        int cost_from_cdf[CDEF_STRENGTHS_NUM - 1][CDEF_STRENGTHS_NUM];
-        if (nb_strengths >= 2) {
-          for (int ctx = 0; ctx < CDEF_STRENGTH_INDEX0_CTX; ++ctx) {
-            av2_cost_tokens_from_cdf(strength_index0_cost_from_cdf[ctx],
-                                     cdef_strength_index0_cdf[ctx], 2, NULL);
-          }
-          if (nb_strengths > 2) {
-            av2_cost_tokens_from_cdf(cost_from_cdf[nb_strengths - 3],
-                                     cdef_cdf[nb_strengths - 3],
-                                     CDEF_STRENGTHS_NUM, NULL);
-          }
-        }
         const int strength_index0_ctx =
             get_cdef_context(cm, sb_index[count_idx]);
+        int strength_index0_cost[2];
+        if (nb_strengths >= 2) {
+          av2_cost_tokens_from_cdf(
+              strength_index0_cost,
+              cdef_strength_index0_cdf[strength_index0_ctx], 2, NULL);
+        }
         for (int gi = 0; gi < nb_strengths; gi++) {
           uint64_t curr = mse[0][count_idx][best_lev0[gi]];
           if (num_planes > 1) curr += mse[1][count_idx][best_lev1[gi]];
           int sb_rate_cost = 0;
           if (nb_strengths >= 2) {
             if (gi == 0) {
-              sb_rate_cost =
-                  strength_index0_cost_from_cdf[strength_index0_ctx][1];
+              sb_rate_cost = strength_index0_cost[1];
             } else if (gi == 1 && nb_strengths == 2) {
-              sb_rate_cost =
-                  strength_index0_cost_from_cdf[strength_index0_ctx][0];
+              sb_rate_cost = strength_index0_cost[0];
             } else {
-              sb_rate_cost =
-                  strength_index0_cost_from_cdf[strength_index0_ctx][0] +
-                  cost_from_cdf[nb_strengths - 3][gi - 1];
+              sb_rate_cost = strength_index0_cost[0] + cost_from_cdf[gi - 1];
             }
           }
 
@@ -856,6 +1005,8 @@ void av2_cdef_search(const YV12_BUFFER_CONFIG *frame,
           if (nb_strengths > 2 && best_gi >= 1) {
             update_cdf(cdef_cdf[nb_strengths - 3], best_gi - 1,
                        nb_strengths - 1);
+            av2_cost_tokens_from_cdf(cost_from_cdf, cdef_cdf[nb_strengths - 3],
+                                     CDEF_STRENGTHS_NUM, NULL);
           }
         }
 
@@ -917,35 +1068,33 @@ void av2_cdef_search(const YV12_BUFFER_CONFIG *frame,
   av2_copy(cdef_strength_index0_cdf, cm->fc->cdef_strength_index0_cdf);
   av2_copy(cdef_cdf, cm->fc->cdef_cdf);
   cdef_info->nb_cdef_strengths = best_nb_strength;
+  int final_cost_from_cdf[CDEF_STRENGTHS_NUM];
+  if (best_nb_strength > 2) {
+    av2_cost_tokens_from_cdf(final_cost_from_cdf,
+                             cdef_cdf[best_nb_strength - 3], CDEF_STRENGTHS_NUM,
+                             NULL);
+  }
   for (int i = 0; i < sb_count; i++) {
     uint64_t best_mse = UINT64_MAX;
     int best_gi = 0;
-    int strength_index0_cost_from_cdf[CDEF_STRENGTH_INDEX0_CTX][2];
-    int cost_from_cdf[CDEF_STRENGTHS_NUM - 1][CDEF_STRENGTHS_NUM];
-    if (best_nb_strength >= 2) {
-      for (int ctx = 0; ctx < CDEF_STRENGTH_INDEX0_CTX; ++ctx) {
-        av2_cost_tokens_from_cdf(strength_index0_cost_from_cdf[ctx],
-                                 cdef_strength_index0_cdf[ctx], 2, NULL);
-      }
-      if (best_nb_strength > 2) {
-        av2_cost_tokens_from_cdf(cost_from_cdf[best_nb_strength - 3],
-                                 cdef_cdf[best_nb_strength - 3],
-                                 CDEF_STRENGTHS_NUM, NULL);
-      }
-    }
     const int strength_index0_ctx = get_cdef_context(cm, sb_index[i]);
+    int strength_index0_cost[2];
+    if (best_nb_strength >= 2) {
+      av2_cost_tokens_from_cdf(strength_index0_cost,
+                               cdef_strength_index0_cdf[strength_index0_ctx], 2,
+                               NULL);
+    }
     for (int gi = 0; gi < best_nb_strength; gi++) {
       uint64_t curr = mse[0][i][cdef_info->cdef_strengths[gi]];
       if (num_planes > 1) curr += mse[1][i][cdef_info->cdef_uv_strengths[gi]];
       int sb_rate_cost = 0;
       if (best_nb_strength >= 2) {
         if (gi == 0) {
-          sb_rate_cost = strength_index0_cost_from_cdf[strength_index0_ctx][1];
+          sb_rate_cost = strength_index0_cost[1];
         } else if (gi == 1 && best_nb_strength == 2) {
-          sb_rate_cost = strength_index0_cost_from_cdf[strength_index0_ctx][0];
+          sb_rate_cost = strength_index0_cost[0];
         } else {
-          sb_rate_cost = strength_index0_cost_from_cdf[strength_index0_ctx][0] +
-                         cost_from_cdf[best_nb_strength - 3][gi - 1];
+          sb_rate_cost = strength_index0_cost[0] + final_cost_from_cdf[gi - 1];
         }
       }
 
@@ -968,6 +1117,9 @@ void av2_cdef_search(const YV12_BUFFER_CONFIG *frame,
       if (best_nb_strength > 2 && best_gi >= 1) {
         update_cdf(cdef_cdf[best_nb_strength - 3], best_gi - 1,
                    best_nb_strength - 1);
+        av2_cost_tokens_from_cdf(final_cost_from_cdf,
+                                 cdef_cdf[best_nb_strength - 3],
+                                 CDEF_STRENGTHS_NUM, NULL);
       }
     }
 
