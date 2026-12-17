@@ -458,13 +458,12 @@ static int adjust_q_cbr(const AV2_COMP *cpi, int q, int active_worst_quality) {
   // if frame_source_sad is non-trivial, relax max_delta_up and bypass the
   // oscillation clamp below so Q can increase rapidly.
   const bool is_cbr_bru_frame = cpi->sf.rt_sf.rtc_enable_bru && cm->bru.enabled;
-  // Suppress the +120 low-buffer overshoot jump on screen aq-mode=3 scene cuts
-  // (where av2_encodedframe_overshoot_cbr() already blends Q toward 160) and
-  // on whole-frame skips or positive-buffer >=75%-skip BRU frames.
+  // Suppress the low-buffer overshoot jump on scene cuts (where
+  // av2_encodedframe_overshoot_cbr() already blends Q toward 160) and on
+  // whole-frame skips or positive-buffer >=75%-skip aq-mode=3 screen BRU
+  // frames.
   const bool suppress_bru_overshoot =
-      (cpi->sf.rt_sf.rtc_enable_bru && cpi->is_screen_content_type &&
-       cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ &&
-       cpi->sf.rt_sf.overshoot_detection_cbr == FAST_DETECTION_MAXQ &&
+      (cpi->sf.rt_sf.overshoot_detection_cbr == FAST_DETECTION_MAXQ &&
        rc->high_source_sad) ||
       (is_cbr_bru_frame && cpi->is_screen_content_type &&
        cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ &&
@@ -824,10 +823,11 @@ void av2_rc_update_rate_correction_factors(AV2_COMP *cpi, int width,
   }
   // Work out a size correction factor in floating point (avoiding integer
   // truncation bias) and clamp lower bound to 0.25 like libaom.
+  double raw_cf = 1.0;
   if (projected_size_based_on_q > FRAME_OVERHEAD_BITS)
-    correction_factor = (double)cpi->rc.projected_frame_size /
-                        (double)projected_size_based_on_q;
-  correction_factor = AVMMAX(correction_factor, 0.25);
+    raw_cf = (double)cpi->rc.projected_frame_size /
+             (double)projected_size_based_on_q;
+  correction_factor = AVMMAX(raw_cf, 0.25);
 
   double min_bpb_factor = MIN_BPB_FACTOR;
   if (is_cbr_bru_frame && correction_factor < 1.0) {
@@ -862,11 +862,19 @@ void av2_rc_update_rate_correction_factors(AV2_COMP *cpi, int width,
 
   if (correction_factor > 1.01) {
     // We are not already at the worst allowable quality.
-    // Dampen upward rate-correction jumps during cyclic-refresh bursts on
-    // non-screen content so base Q does not overreact and hoard buffer.
+    // Dampen upward rate-correction jumps during cyclic-refresh bursts so base
+    // Q does not overreact and hoard buffer. On >720p screen content, require
+    // refreshed blocks, low motion, and recent underspend so scroll/redraw
+    // overshoots still react promptly.
     if (cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ &&
         cpi->cyclic_refresh->apply_cyclic_refresh &&
-        !cpi->is_screen_content_type && cpi->rc.frames_since_key > 1) {
+        cpi->rc.frames_since_key > 1 &&
+        (!cpi->is_screen_content_type ||
+         (cm->width * cm->height > 1280 * 720 &&
+          cpi->cyclic_refresh->actual_num_seg1_blocks > 0 &&
+          cpi->cyclic_refresh->cnt_zeromv >= 80 &&
+          cpi->cyclic_refresh->avg_frame_low_motion >= 75.0 &&
+          cpi->rc.rolling_actual_bits < cpi->rc.rolling_target_bits))) {
       adjustment_limit = AVMMIN(0.25, adjustment_limit);
     }
     correction_factor = 1.0 + ((correction_factor - 1.0) * adjustment_limit);
@@ -874,11 +882,19 @@ void av2_rc_update_rate_correction_factors(AV2_COMP *cpi, int width,
     if (rate_correction_factor > MAX_BPB_FACTOR)
       rate_correction_factor = MAX_BPB_FACTOR;
   } else if (correction_factor < 0.99) {
-    // Symmetric reciprocal damping matching libaom.
-    correction_factor = 1.0 / correction_factor;
-    correction_factor = 1.0 + ((correction_factor - 1.0) * adjustment_limit);
-    correction_factor = 1.0 / correction_factor;
-    rate_correction_factor *= correction_factor;
+    // On extreme non-BRU realtime undershoots (raw_cf < 0.03, e.g. static
+    // copy/sync frames right after a burst), relax linearly down to 0.25x
+    // (matching pre-#5873) so rate_correction_factor does not stall under the
+    // 0.25-clamped reciprocal step (0.40x).
+    if (cpi->oxcf.mode == REALTIME && !is_cbr_bru_frame && raw_cf < 0.03) {
+      rate_correction_factor *= 0.25 + 0.75 * AVMMAX(raw_cf, 0.0);
+    } else {
+      // Symmetric reciprocal damping matching libaom.
+      correction_factor = 1.0 / correction_factor;
+      correction_factor = 1.0 + ((correction_factor - 1.0) * adjustment_limit);
+      correction_factor = 1.0 / correction_factor;
+      rate_correction_factor *= correction_factor;
+    }
     if (rate_correction_factor < min_bpb_factor)
       rate_correction_factor = min_bpb_factor;
   }
