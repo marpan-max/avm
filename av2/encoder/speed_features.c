@@ -1358,14 +1358,13 @@ static void set_rt_speed_features_framesize_independent(
       sf->mv_sf.subpel_search_method = SUBPEL_TREE_PRUNED_MORE;
     }
     sf->intra_sf.skip_intra_dip_search = true;
-    sf->intra_sf.intra_mode_prune_top = TOP_INTRA_MODEL_COUNT;
+    sf->intra_sf.intra_mode_prune_top = 3;
     sf->part_sf.default_min_partition_size = BLOCK_8X8;
     sf->tx_sf.tx_type_search.use_reduced_intra_txset = 1;
     sf->rt_sf.use_nonrd_pickmode = 1;
     sf->rt_sf.hybrid_intra_pickmode_nonrd = true;
     sf->rt_sf.use_color_sensitivity_nonrd = 1;
     if (cpi->oxcf.tune_cfg.content == AVM_CONTENT_SCREEN) {
-      sf->intra_sf.intra_mode_prune_top = 3;
       sf->rt_sf.skip_newmv_flat_blocks_screen_nonrd = 1;
       sf->rt_sf.split_for_chroma_detail = true;
     }
