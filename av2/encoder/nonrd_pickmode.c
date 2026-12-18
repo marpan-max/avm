@@ -1777,7 +1777,10 @@ static void search_filter_ref_nonrd(
                                       pd->dst.stride, &sse_u);
     const int64_t sse = (int64_t)sse_u;
     if (do_int_filter_select) {
-      const int num_fltrs = (!is_screen_content_nonrd(cpi) &&
+      // Prune MULTITAP_SHARP on >= 360p camera where EIGHTTAP_REGULAR/SMOOTH
+      // match or beat it at lower complexity.
+      const bool ge_360p = (int64_t)cm->width * cm->height >= 640 * 360;
+      const int num_fltrs = (!is_screen_content_nonrd(cpi) && !ge_360p &&
                              (cpi->rc.high_source_sad || block_has_color))
                                 ? 3
                                 : 2;
@@ -1845,8 +1848,10 @@ static void search_filter_ref_nonrd(
     // blocks when EIGHTTAP_SMOOTH already beats or ties EIGHTTAP_REGULAR.
     // Note: block_has_color is only populated when
     // use_color_sensitivity_nonrd >= 3 (false otherwise).
-    if (i == 2 && (is_scr || (!cpi->rc.high_source_sad && !block_has_color &&
-                              sse_reg >= sse_sm))) {
+    const bool ge_360p = (int64_t)cm->width * cm->height >= 640 * 360;
+    if (i == 2 &&
+        (is_scr || ge_360p ||
+         (!cpi->rc.high_source_sad && !block_has_color && sse_reg >= sse_sm))) {
       break;
     }
     mbmi->interp_fltr = kFilters[i];
@@ -2163,6 +2168,10 @@ static void block_uvrd_nonrd_thresh(const AV2_COMP *cpi, MACROBLOCK *x,
       sse = (int64_t)sse_u;
       const int64_t var = AVMMIN((int64_t)var_u, sse);
       model_rd_uv_plane_nonrd(x, plane, bs, sse, var, &plane_rate, &plane_dist);
+      // Match camera luma YRD 3/4 rate scaling so chroma/luma RD stay balanced.
+      if (!is_screen_content_nonrd(cpi)) {
+        plane_rate = (plane_rate * 3) >> 2;
+      }
       plane_skip = (plane_rate == 0);
     }
 
@@ -4126,14 +4135,13 @@ void av2_nonrd_pick_inter_mode_sb(AV2_COMP *cpi, struct TileDataEnc *tile_data,
             best_rdc.dist <= (skip_dist_thresh << 1)) {
           continue;
         }
-        const bool is_aq_cr = (cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ);
-        const bool has_lt_ref = (lt_ref >= 0 && lt_ref < INTER_REFS_PER_FRAME);
         const bool preserve_sec_zmv =
             sf->rt_sf.nonrd_preserve_sec_ref_zeromv && !is_screen;
-        const int64_t sec_skip_thresh =
-            (preserve_sec_zmv && (is_aq_cr || has_lt_ref) && this_mode != NEWMV)
-                ? (skip_dist_thresh >> 1)
-                : skip_dist_thresh;
+        // Tighten the skip-distortion early-out for cheap non-NEWMV secondary
+        // reference candidates on camera content (no extra motion search).
+        const int64_t sec_skip_thresh = (!is_screen && this_mode != NEWMV)
+                                            ? (skip_dist_thresh >> 2)
+                                            : skip_dist_thresh;
         const bool keep_special_zmv =
             preserve_sec_zmv ? ((rf0 == x->vbp_ref_frame ||
                                  (rf0 == lt_ref &&

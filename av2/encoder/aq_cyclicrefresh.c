@@ -594,7 +594,9 @@ void av2_cyclic_refresh_update_parameters(AV2_COMP *const cpi,
       (frames_since_scene_change > 20 &&
        rc->avg_frame_qindex[INTER_FRAME] > qp_max_thresh) ||
       (cr->avg_frame_low_motion < (is_screen_content ? 30 : 45) &&
-       frames_since_scene_change > 40)) {
+       frames_since_scene_change > 40) ||
+      (!is_screen_content && cpi->oxcf.speed >= 8 &&
+       cr->avg_frame_low_motion < 50 && frames_since_scene_change > 15)) {
     cr->apply_cyclic_refresh = 0;
     return;
   }
@@ -670,6 +672,11 @@ void av2_cyclic_refresh_update_parameters(AV2_COMP *const cpi,
       cr->percent_refresh = 0;
       cr->rate_ratio_qdelta = 1.0;
     }
+  }
+  if (!is_screen_content && cpi->oxcf.speed >= 8 &&
+      frames_since_scene_change > 15 && cr->avg_frame_low_motion < 70) {
+    cr->percent_refresh = AVMMIN(cr->percent_refresh, 8);
+    cr->rate_ratio_qdelta = AVMMIN(cr->rate_ratio_qdelta, 1.75);
   }
   cr->percent_refresh = clamp(cr->percent_refresh, 0, 100);
   // Weight for segment prior to encoding: take the average of the target

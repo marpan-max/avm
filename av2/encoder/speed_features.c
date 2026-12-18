@@ -1357,14 +1357,13 @@ static void set_rt_speed_features_framesize_independent(
       sf->mv_sf.subpel_search_method = SUBPEL_TREE_PRUNED_MORE;
     }
     sf->intra_sf.skip_intra_dip_search = true;
-    sf->intra_sf.intra_mode_prune_top = TOP_INTRA_MODEL_COUNT;
+    sf->intra_sf.intra_mode_prune_top = 3;
     sf->part_sf.default_min_partition_size = BLOCK_8X8;
     sf->tx_sf.tx_type_search.use_reduced_intra_txset = 1;
     sf->rt_sf.use_nonrd_pickmode = 1;
     sf->rt_sf.hybrid_intra_pickmode_nonrd = true;
     sf->rt_sf.use_color_sensitivity_nonrd = 1;
     if (cpi->oxcf.tune_cfg.content == AVM_CONTENT_SCREEN) {
-      sf->intra_sf.intra_mode_prune_top = 3;
       sf->rt_sf.skip_newmv_flat_blocks_screen_nonrd = 1;
       sf->rt_sf.split_for_chroma_detail = true;
     }
@@ -1417,16 +1416,16 @@ static void set_rt_speed_features_framesize_dependent(AV2_COMP *const cpi,
       if (!frame_is_intra_only(cm)) {
         sf->mv_sf.subpel_force_stop = is_cam ? EIGHTH_PEL : QUARTER_PEL;
       }
-      // Keep uniform chroma evaluation on < 360p camera (where small-block UV
-      // evaluation is cheap), and use block-uniform chroma sensitivity (mode 3)
-      // on 360p..720p camera so every inter candidate evaluates the same chroma
-      // planes without asymmetric uv_dist biasing reference or mode selection.
-      sf->rt_sf.use_color_sensitivity_nonrd =
-          is_cam ? (is_lowres ? 0 : (is_le_720p ? 3 : 2)) : 1;
+      // Keep uniform chroma evaluation on <= 720p camera so inter mode and
+      // reference selection always score real U/V distortion/rate.
+      sf->rt_sf.use_color_sensitivity_nonrd = is_cam ? (is_le_720p ? 0 : 2) : 1;
       sf->rt_sf.nonrd_preserve_sec_ref_zeromv = is_cam ? 1 : 0;
       sf->rt_sf.nonrd_winner_inter_tx_search = is_cam ? 1 : 0;
       sf->rt_sf.nonrd_reduced_inter_tx_set = is_cam ? 3 : 0;
       sf->rt_sf.nonrd_prune_inter_ac_var = is_cam ? 1 : 0;
+      sf->lpf_sf.cdef_pick_method = (is_cam && !is_lowres)
+                                        ? CDEF_FAST_SEARCH_LVL4
+                                        : CDEF_FAST_SEARCH_LVL3;
     }
     set_speed_feature_params(cpi);
   }

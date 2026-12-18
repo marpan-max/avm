@@ -663,6 +663,16 @@ static inline void set_vbp_thresholds(AV2_COMP *cpi, int64_t thresholds[],
         }
       }
     }
+    // Speed 8 non-RD pickmode benefits from slightly coarser partitioning on
+    // <= 288p and slightly finer partitioning on > 288p camera content.
+    if (cpi->oxcf.speed >= 8) {
+      const int num = (num_pixels <= RESOLUTION_288P) ? 11 : 7;
+      for (int k = 2; k <= 4; ++k) {
+        if (thresholds[k] < (INT64_MAX >> 4)) {
+          thresholds[k] = (thresholds[k] * num) >> 3;
+        }
+      }
+    }
   }
 }
 

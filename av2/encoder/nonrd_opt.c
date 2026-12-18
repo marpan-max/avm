@@ -407,6 +407,11 @@ void av2_block_yrd_nonrd(const AV2_COMP *cpi, MACROBLOCK *x, RD_STATS *rd_stats,
   const bool use_fused_8bit_hadamard =
       (use_fused && primary_tx_type == DCT_DCT && xd->bd == 8);
   const bool use_known_sse_skip = (single_tu && xd->bd == 8 && known_sse >= 0);
+  // Camera content with DCT + trellis coding has lower bits-per-SATD than the
+  // Hadamard 4x estimate; keep 4x for screen content and SCC frames.
+  const bool is_cam_yrd = cpi->oxcf.tune_cfg.content != AVM_CONTENT_SCREEN &&
+                          !cpi->common.features.allow_screen_content_tools &&
+                          !av2_is_strong_scc(cpi);
 
   DECLARE_ALIGNED(32, tran_low_t, coeff_buf[32 * 32]);
 
@@ -513,9 +518,11 @@ void av2_block_yrd_nonrd(const AV2_COMP *cpi, MACROBLOCK *x, RD_STATS *rd_stats,
             rd_stats->rdcost = INT64_MAX;
             return;
           }
+          const int64_t partial_satd_rate =
+              is_cam_yrd ? (((int64_t)total_satd * 3) << AV2_PROB_COST_SHIFT)
+                         : ((int64_t)total_satd << (2 + AV2_PROB_COST_SHIFT));
           const int64_t partial_rate64 =
-              ((int64_t)total_satd << (2 + AV2_PROB_COST_SHIFT)) +
-              ((int64_t)eob_cost << AV2_PROB_COST_SHIFT);
+              partial_satd_rate + ((int64_t)eob_cost << AV2_PROB_COST_SHIFT);
           const int partial_rate =
               (int)AVMMIN(partial_rate64, (int64_t)INT_MAX >> 2);
           if (RDCOST(x->rdmult, base_rate + partial_rate, total_dist) >=
@@ -539,9 +546,11 @@ void av2_block_yrd_nonrd(const AV2_COMP *cpi, MACROBLOCK *x, RD_STATS *rd_stats,
     rd_stats->skip_txfm = 1;
     *skippable = 1;
   } else {
+    const int64_t block_satd_rate =
+        is_cam_yrd ? (((int64_t)total_satd * 3) << AV2_PROB_COST_SHIFT)
+                   : ((int64_t)total_satd << (2 + AV2_PROB_COST_SHIFT));
     const int64_t block_rate =
-        ((int64_t)total_satd << (2 + AV2_PROB_COST_SHIFT)) +
-        ((int64_t)eob_cost << AV2_PROB_COST_SHIFT);
+        block_satd_rate + ((int64_t)eob_cost << AV2_PROB_COST_SHIFT);
     const int coeff_rate = (int)AVMMIN(block_rate, (int64_t)INT_MAX >> 2);
     if (RDCOST(x->rdmult, coeff_rate, total_dist) >=
         RDCOST(x->rdmult, 0, total_sse)) {

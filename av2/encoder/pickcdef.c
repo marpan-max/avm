@@ -35,15 +35,25 @@
   (REDUCED_PRI_STRENGTHS_LVL2 * CDEF_SEC_STRENGTHS)
 #define REDUCED_TOTAL_STRENGTHS_LVL3 \
   (REDUCED_PRI_STRENGTHS_LVL2 * REDUCED_SEC_STRENGTHS_LVL3)
+#define REDUCED_PRI_STRENGTHS_LVL4 3
+#define REDUCED_SEC_STRENGTHS_LVL4 2
+#define REDUCED_TOTAL_STRENGTHS_LVL4 \
+  (REDUCED_PRI_STRENGTHS_LVL4 * REDUCED_SEC_STRENGTHS_LVL4)
 #define TOTAL_STRENGTHS (CDEF_PRI_STRENGTHS * CDEF_SEC_STRENGTHS)
 
 static const int priconv_lvl1[REDUCED_PRI_STRENGTHS_LVL1] = { 0, 1, 2,  3,
                                                               5, 7, 10, 13 };
 static const int priconv_lvl2[REDUCED_PRI_STRENGTHS_LVL2] = { 0, 2, 4, 8, 14 };
 static const int secconv_lvl3[REDUCED_SEC_STRENGTHS_LVL3] = { 0, 2 };
+static const int priconv_lvl4[REDUCED_PRI_STRENGTHS_LVL4] = { 0, 2, 8 };
+static const int secconv_lvl4[REDUCED_SEC_STRENGTHS_LVL4] = { 0, 2 };
 static const int nb_cdef_strengths[CDEF_PICK_METHODS] = {
-  TOTAL_STRENGTHS, REDUCED_TOTAL_STRENGTHS_LVL1, REDUCED_TOTAL_STRENGTHS_LVL2,
-  REDUCED_TOTAL_STRENGTHS_LVL3, TOTAL_STRENGTHS
+  TOTAL_STRENGTHS,
+  REDUCED_TOTAL_STRENGTHS_LVL1,
+  REDUCED_TOTAL_STRENGTHS_LVL2,
+  REDUCED_TOTAL_STRENGTHS_LVL3,
+  REDUCED_TOTAL_STRENGTHS_LVL4,
+  TOTAL_STRENGTHS
 };
 
 // Get primary and secondary filter strength for the given strength index and
@@ -52,9 +62,10 @@ static INLINE void get_cdef_filter_strengths(CDEF_PICK_METHOD pick_method,
                                              int *pri_strength,
                                              int *sec_strength,
                                              int strength_idx) {
-  const int tot_sec_filter = (pick_method == CDEF_FAST_SEARCH_LVL3)
-                                 ? REDUCED_SEC_STRENGTHS_LVL3
-                                 : CDEF_SEC_STRENGTHS;
+  const int tot_sec_filter =
+      (pick_method == CDEF_FAST_SEARCH_LVL3)   ? REDUCED_SEC_STRENGTHS_LVL3
+      : (pick_method == CDEF_FAST_SEARCH_LVL4) ? REDUCED_SEC_STRENGTHS_LVL4
+                                               : CDEF_SEC_STRENGTHS;
   const int pri_idx = strength_idx / tot_sec_filter;
   const int sec_idx = strength_idx % tot_sec_filter;
   *pri_strength = pri_idx;
@@ -67,6 +78,10 @@ static INLINE void get_cdef_filter_strengths(CDEF_PICK_METHOD pick_method,
     case CDEF_FAST_SEARCH_LVL3:
       *pri_strength = priconv_lvl2[pri_idx];
       *sec_strength = secconv_lvl3[sec_idx];
+      break;
+    case CDEF_FAST_SEARCH_LVL4:
+      *pri_strength = priconv_lvl4[pri_idx];
+      *sec_strength = secconv_lvl4[sec_idx];
       break;
     default: assert(0 && "Invalid CDEF search method");
   }
@@ -232,7 +247,7 @@ static uint64_t joint_strength_search(int *best_lev, int nb_strengths,
                                       CDEF_PICK_METHOD pick_method) {
   uint64_t best_tot_mse;
   int fast = (pick_method >= CDEF_FAST_SEARCH_LVL1 &&
-              pick_method <= CDEF_FAST_SEARCH_LVL3);
+              pick_method <= CDEF_FAST_SEARCH_LVL4);
   int i;
   best_tot_mse = (uint64_t)1 << 63;
   /* Greedy search: add one strength options at a time. */
@@ -589,9 +604,10 @@ static void cdef_search_filter_block(const CdefSearchCtx *ctx,
     return;
   }
 
-  const int tot_sec = (ctx->pick_method == CDEF_FAST_SEARCH_LVL3)
-                          ? REDUCED_SEC_STRENGTHS_LVL3
-                          : CDEF_SEC_STRENGTHS;
+  const int tot_sec =
+      (ctx->pick_method == CDEF_FAST_SEARCH_LVL3)   ? REDUCED_SEC_STRENGTHS_LVL3
+      : (ctx->pick_method == CDEF_FAST_SEARCH_LVL4) ? REDUCED_SEC_STRENGTHS_LVL4
+                                                    : CDEF_SEC_STRENGTHS;
   const int tot_pri = ctx->total_strengths / tot_sec;
   assert(tot_pri > 0 && tot_pri <= CDEF_PRI_STRENGTHS);
   const int coeff_shift = ctx->coeff_shift;
@@ -933,7 +949,7 @@ void av2_cdef_search(const YV12_BUFFER_CONFIG *frame,
       6;
   const int damping = AVMMIN(3 + damping_offset, 6);
   const int fast = (pick_method >= CDEF_FAST_SEARCH_LVL1 &&
-                    pick_method <= CDEF_FAST_SEARCH_LVL3);
+                    pick_method <= CDEF_FAST_SEARCH_LVL4);
   const int total_strengths = nb_cdef_strengths[pick_method];
   const int num_planes = av2_num_planes(cm);
   av2_setup_dst_planes(xd->plane, frame, 0, 0, 0, num_planes, NULL);
