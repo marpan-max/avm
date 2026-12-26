@@ -680,7 +680,8 @@ static inline void set_vbp_thresholds(AV2_COMP *cpi, int64_t thresholds[],
       }
     }
     // Bias camera inter blocks away from 16x16->8x8 VBP splits.
-    if (cpi->sf.rt_sf.motion_part_refine_nonrd &&
+    if ((cpi->sf.rt_sf.motion_part_refine_nonrd ||
+         cpi->sf.rt_sf.motion_part_refine_rd) &&
         thresholds[4] < (INT64_MAX >> 2)) {
       thresholds[4] <<= 2;
     }

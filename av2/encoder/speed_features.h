@@ -1755,6 +1755,13 @@ typedef struct REALTIME_SPEED_FEATURES {
   // coded 32x32 inter blocks with localized 16x16 prediction error.
   bool motion_part_refine_nonrd;
 
+  // Motion-aware partition refinement for camera inter frames at speed 7
+  // (RD pickmode with variance-based partitioning): reuses the VBP 16x16->8x8
+  // split bias and causal-neighbor SSE gating from motion_part_refine_nonrd,
+  // and compares RD pickmode costs (with early exit) for 32x32 4-way merges
+  // and 32x32 / 16x16 4-way splits.
+  bool motion_part_refine_rd;
+
   // Post-pickmode luma TX partition and primary TX type search (with
   // chroma-inherited TX guard) for winning <= 32x32 inter blocks in non-RD
   // mode search:

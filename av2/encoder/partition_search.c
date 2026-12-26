@@ -2801,38 +2801,26 @@ static bool get_nbr_ref_fmv_nonrd(const AV2_COMMON *cm, int r, int c,
   return true;
 }
 
-// Re-merges <= 32x32 camera blocks that variance-based partitioning split when
-// an above or left neighbor's (ref, fullpel MV) predicts the whole block and
-// every sub-block within a quantizer-scaled skip-floor SSE bound.
-static bool try_skip_motion_merge_nonrd(const AV2_COMP *cpi,
-                                        const TileInfo *tile_info,
-                                        const MACROBLOCK *x, int mi_row,
-                                        int mi_col, BLOCK_SIZE bsize,
-                                        PARTITION_TYPE cur_part,
-                                        PARTITION_TREE *ptree) {
+// Returns true when an above/left causal neighbor's (ref, fullpel MV) (or
+// optional (primary_ref, 0, 0) fallback) predicts the whole block and every
+// sub-block within the skip-floor SSE caps (whole <= qstep^2/64, each
+// sub-block <= qstep^2/32).
+static bool nbr_mv_merge_sse_ok(const AV2_COMP *cpi, const TileInfo *tile_info,
+                                const MACROBLOCK *x, int mi_row, int mi_col,
+                                BLOCK_SIZE bsize, bool is_horz_sq,
+                                bool try_zero_mv) {
   const AV2_COMMON *const cm = &cpi->common;
   const MACROBLOCKD *const xd = &x->e_mbd;
-  if (ptree == NULL || xd->tree_type != SHARED_PART ||
-      x->in_chroma_split_nonrd) {
-    return false;
-  }
-  // AV2 represents 4-way splits as HORZ -> two VERT children; restrict to
-  // <= 32x32 so 64x64 blocks keep <= 32x32 winner TX search.
-  const bool is_horz_sq = (cur_part == PARTITION_HORZ) &&
-                          (bsize == BLOCK_32X32 || bsize == BLOCK_16X16);
-  const bool is_vert_rect = (cur_part == PARTITION_VERT) &&
-                            (bsize == BLOCK_32X16 || bsize == BLOCK_16X8);
-  if (!is_horz_sq && !is_vert_rect) return false;
-
   const int y0 = mi_row * MI_SIZE;
   const int x0 = mi_col * MI_SIZE;
   const int bw = block_size_wide[bsize];
   const int bh = block_size_high[bsize];
   if (y0 + bh > cm->height || x0 + bw > cm->width) return false;
 
-  // Gather up to 2 unique causal (above, left) neighbor MVs within the tile.
-  const YV12_BUFFER_CONFIG *c_yv[2];
-  FULLPEL_MV c_mv[2];
+  // Gather unique causal (above, left) neighbor MVs within the tile, plus
+  // optional (primary_ref, 0, 0) fallback.
+  const YV12_BUFFER_CONFIG *c_yv[3];
+  FULLPEL_MV c_mv[3];
   int n_cands = 0;
   if (mi_row > tile_info->mi_row_start &&
       get_nbr_ref_fmv_nonrd(cm, mi_row - 1, mi_col, &c_yv[0], &c_mv[0])) {
@@ -2846,6 +2834,18 @@ static bool try_skip_motion_merge_nonrd(const AV2_COMP *cpi,
        c_mv[0].col != tmv.col)) {
     c_yv[n_cands] = tyv;
     c_mv[n_cands++] = tmv;
+  }
+  const MV_REFERENCE_FRAME zrf =
+      (cm->bru.enabled && cm->bru.update_ref_idx == 0) ? 1 : 0;
+  if (try_zero_mv && (cm->ref_frame_flags & (1 << zrf))) {
+    const YV12_BUFFER_CONFIG *const zyv = get_ref_frame_yv12_buf(cm, zrf);
+    if (zyv != NULL && zyv->y_crop_width == cm->width &&
+        zyv->y_crop_height == cm->height &&
+        (n_cands < 1 || c_yv[0] != zyv || c_mv[0].row || c_mv[0].col) &&
+        (n_cands < 2 || c_yv[1] != zyv || c_mv[1].row || c_mv[1].col)) {
+      c_yv[n_cands] = zyv;
+      c_mv[n_cands++] = (FULLPEL_MV){ 0, 0 };
+    }
   }
   if (n_cands == 0) return false;
 
@@ -2868,7 +2868,6 @@ static bool try_skip_motion_merge_nonrd(const AV2_COMP *cpi,
   const int64_t qstep_px = av2_luma_qstep_px_nonrd(ac_q, xd->bd);
   const uint64_t qstep_sq = (uint64_t)(qstep_px * qstep_px);
 
-  // Skip-floor SSE caps: whole <= qstep^2/64, each sub-block <= qstep^2/32.
   const uint64_t whole_cap = ((uint64_t)bw * bh * qstep_sq) >> 6;
   const BLOCK_SIZE sub_bs = get_partition_subsize(
       bsize, is_horz_sq ? PARTITION_SPLIT : PARTITION_VERT);
@@ -2879,9 +2878,6 @@ static bool try_skip_motion_merge_nonrd(const AV2_COMP *cpi,
   const int src_stride = cpi->source->y_stride;
   const uint16_t *const src_base = cpi->source->y_buffer + y0 * src_stride + x0;
 
-  // Single-pass sub-block SSE sum with early exit; once a candidate passes,
-  // collapse the subtree. In-frame SHARED_PART blocks with aspect ratio <= 2
-  // always permit PARTITION_NONE with no normatively forced split.
   for (int c = 0; c < n_cands; ++c) {
     const YV12_BUFFER_CONFIG *const yv = c_yv[c];
     const int ry = y0 + c_mv[c].row;
@@ -2906,50 +2902,88 @@ static bool try_skip_motion_merge_nonrd(const AV2_COMP *cpi,
         break;
       }
     }
-    if (!all_ok) continue;
-
-    for (int i = 0; i < 4; ++i) {
-      av2_free_ptree_recursive(ptree->sub_tree[i]);
-      ptree->sub_tree[i] = NULL;
-    }
-    ptree->partition = PARTITION_NONE;
-    if (is_vert_rect) {
-      ptree->bsize = bsize;
-      const PARTITION_TREE *const parent = ptree->parent;
-      set_chroma_ref_info(
-          xd->tree_type, mi_row, mi_col, ptree->index, bsize,
-          &ptree->chroma_ref_info, parent ? &parent->chroma_ref_info : NULL,
-          parent ? parent->bsize : BLOCK_INVALID,
-          parent ? parent->partition : PARTITION_NONE,
-          cm->seq_params.subsampling_x, cm->seq_params.subsampling_y);
-    }
-    return true;
+    if (all_ok) return true;
   }
   return false;
 }
 
-// Splits a 32x32 camera inter block after non-RD mode search when its winning
-// predictor has localized 16x16 quadrant prediction error.
+// Collapses a VBP split (<= 32x32) to PARTITION_NONE in non-RD mode when an
+// above or left neighbor's (ref, fullpel MV) predicts the whole block and
+// every sub-block within a quantizer-scaled skip-floor SSE bound.
+static bool try_skip_motion_merge_nonrd(const AV2_COMP *cpi,
+                                        const TileInfo *tile_info,
+                                        const MACROBLOCK *x, int mi_row,
+                                        int mi_col, BLOCK_SIZE bsize,
+                                        PARTITION_TYPE cur_part,
+                                        PARTITION_TREE *ptree) {
+  const AV2_COMMON *const cm = &cpi->common;
+  const MACROBLOCKD *const xd = &x->e_mbd;
+  if (ptree == NULL || xd->tree_type != SHARED_PART ||
+      x->in_chroma_split_nonrd) {
+    return false;
+  }
+  // AV2 represents 4-way splits as HORZ -> two VERT children; restrict to
+  // <= 32x32 so 64x64 blocks keep <= 32x32 winner TX search.
+  const bool is_horz_sq = (cur_part == PARTITION_HORZ) &&
+                          (bsize == BLOCK_32X32 || bsize == BLOCK_16X16);
+  const bool is_vert_rect = (cur_part == PARTITION_VERT) &&
+                            (bsize == BLOCK_32X16 || bsize == BLOCK_16X8);
+  if (!is_horz_sq && !is_vert_rect) return false;
+
+  if (!nbr_mv_merge_sse_ok(cpi, tile_info, x, mi_row, mi_col, bsize, is_horz_sq,
+                           /*try_zero_mv=*/false)) {
+    return false;
+  }
+
+  for (int i = 0; i < 4; ++i) {
+    av2_free_ptree_recursive(ptree->sub_tree[i]);
+    ptree->sub_tree[i] = NULL;
+  }
+  ptree->partition = PARTITION_NONE;
+  if (is_vert_rect) {
+    ptree->bsize = bsize;
+    const PARTITION_TREE *const parent = ptree->parent;
+    set_chroma_ref_info(
+        xd->tree_type, mi_row, mi_col, ptree->index, bsize,
+        &ptree->chroma_ref_info, parent ? &parent->chroma_ref_info : NULL,
+        parent ? parent->bsize : BLOCK_INVALID,
+        parent ? parent->partition : PARTITION_NONE,
+        cm->seq_params.subsampling_x, cm->seq_params.subsampling_y);
+  }
+  return true;
+}
+
+// Returns true when an interior square camera inter block (32x32 or 16x16)
+// should split after mode search because its winning predictor has localized
+// quadrant prediction error.
 static bool inter_luma_motion_needs_split(const AV2_COMP *cpi, MACROBLOCK *x,
-                                          int mi_row, int mi_col) {
+                                          int mi_row, int mi_col,
+                                          BLOCK_SIZE bsize,
+                                          int64_t whole_sse_bound,
+                                          bool is_skip) {
   const AV2_COMMON *const cm = &cpi->common;
   MACROBLOCKD *const xd = &x->e_mbd;
-  if (mi_row * MI_SIZE + 32 > cm->height || mi_col * MI_SIZE + 32 > cm->width) {
+  const int bs_px = block_size_wide[bsize];
+  assert(bs_px == block_size_high[bsize]);
+  if (mi_row * MI_SIZE + bs_px > cm->height ||
+      mi_col * MI_SIZE + bs_px > cm->width) {
     return false;
   }
   const MB_MODE_INFO *const mbmi = xd->mi[0];
   const MV_REFERENCE_FRAME rf = mbmi->ref_frame[0];
-  if (x->txfm_search_info.skip_txfm || has_second_ref(mbmi) || rf < 0 ||
-      rf >= INTER_REFS_PER_FRAME) {
+  if (is_skip || has_second_ref(mbmi) || rf < 0 || rf >= INTER_REFS_PER_FRAME) {
     return false;
   }
-  // Gate on whole-block prediction SSE > 256 * qstep^2 / 8 before computing
-  // quadrant SSEs.
+  const BLOCK_SIZE q_bs = get_partition_subsize(bsize, PARTITION_SPLIT);
+  const int hs_px = bs_px >> 1;
+  // Gate on whole-block prediction SSE before computing quadrant SSEs:
+  // qstep^2 / 8 per pel for 32x32, and qstep^2 per pel for 16x16.
   const int64_t qstep_px =
       av2_luma_qstep_px_nonrd(x->plane[AVM_PLANE_Y].dequant_QTX[1], xd->bd);
   const uint64_t qstep_sq = (uint64_t)(qstep_px * qstep_px);
-  const uint64_t qmax_thresh = 32 * qstep_sq;
-  if (x->best_pred_sse_y <= (int64_t)qmax_thresh) {
+  const uint64_t qmax_thresh =
+      (bsize == BLOCK_16X16) ? (64 * qstep_sq) : (32 * qstep_sq);
+  if (whole_sse_bound <= (int64_t)qmax_thresh) {
     return false;
   }
   const struct macroblock_plane *const p = &x->plane[AVM_PLANE_Y];
@@ -2966,9 +3000,14 @@ static bool inter_luma_motion_needs_split(const AV2_COMP *cpi, MACROBLOCK *x,
     av2_setup_pre_planes(xd, 0, cfg, mi_row, mi_col,
                          xd->block_ref_scale_factors[0], 1,
                          &mbmi->chroma_ref_info);
-    if (!av2_get_direct_int_mv_pred_nonrd(cm, xd, mbmi, AVM_PLANE_Y, 32, 32,
-                                          &pred_buf, &pred_stride)) {
-      av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, NULL, BLOCK_32X32,
+    if (!av2_get_direct_int_mv_pred_nonrd(cm, xd, mbmi, AVM_PLANE_Y, bs_px,
+                                          bs_px, &pred_buf, &pred_stride)) {
+      struct macroblockd_plane *const planes = xd->plane;
+      const BUFFER_SET orig_dst = {
+        { planes[0].dst.buf, planes[1].dst.buf, planes[2].dst.buf },
+        { planes[0].dst.stride, planes[1].dst.stride, planes[2].dst.stride },
+      };
+      av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, &orig_dst, bsize,
                                     AVM_PLANE_Y, AVM_PLANE_Y,
                                     x->tip_unit_hooks);
     }
@@ -2976,18 +3015,352 @@ static bool inter_luma_motion_needs_split(const AV2_COMP *cpi, MACROBLOCK *x,
   uint64_t qmax = 0;
   uint64_t qmin = UINT64_MAX;
   for (int i = 0; i < 4; ++i) {
-    const int rr = (i >> 1) * 16;
-    const int cc = (i & 1) * 16;
+    const int rr = (i >> 1) * hs_px;
+    const int cc = (i & 1) * hs_px;
     unsigned int sse = 0;
-    cpi->fn_ptr[BLOCK_16X16].vf(p->src.buf + rr * p->src.stride + cc,
-                                p->src.stride, pred_buf + rr * pred_stride + cc,
-                                pred_stride, &sse);
+    cpi->fn_ptr[q_bs].vf(p->src.buf + rr * p->src.stride + cc, p->src.stride,
+                         pred_buf + rr * pred_stride + cc, pred_stride, &sse);
     qmax = AVMMAX(qmax, (uint64_t)sse);
     qmin = AVMMIN(qmin, (uint64_t)sse);
   }
-  // Split when the worst 16x16 quadrant exceeds qstep^2 / 8 per pel and is at
-  // least 3x the cleanest quadrant.
   return qmax > qmax_thresh && qmax >= qmin * 3;
+}
+
+// Reuses or allocates the PARTITION_NONE PICK_MODE_CONTEXT on pc_tree with
+// refreshed chroma reference info for (mi_row, mi_col, bsize).
+static PICK_MODE_CONTEXT *get_or_reset_nonrd_none_pmc(
+    const AV2_COMMON *cm, ThreadData *td, const MACROBLOCKD *xd,
+    PC_TREE *pc_tree, REGION_TYPE cur_region_type, int mi_row, int mi_col,
+    BLOCK_SIZE bsize) {
+  const int ss_x = xd->plane[1].subsampling_x;
+  const int ss_y = xd->plane[1].subsampling_y;
+  PICK_MODE_CONTEXT **const slot =
+      is_inter_sdp_chroma(cm, cur_region_type, xd->tree_type)
+          ? &pc_tree->none_chroma
+          : &pc_tree->none[cur_region_type];
+  if (*slot == NULL) {
+    *slot = av2_alloc_pmc(cm, xd->tree_type, mi_row, mi_col, bsize, pc_tree,
+                          PARTITION_NONE, 0, ss_x, ss_y, &td->shared_coeff_buf);
+  } else {
+    av2_reset_pmc(*slot);
+    set_chroma_ref_info(
+        xd->tree_type, mi_row, mi_col, 0, bsize, &(*slot)->chroma_ref_info,
+        pc_tree->parent ? &pc_tree->parent->chroma_ref_info : NULL,
+        pc_tree->parent ? pc_tree->parent->block_size : BLOCK_INVALID,
+        PARTITION_NONE, ss_x, ss_y);
+    (*slot)->mic.chroma_ref_info = (*slot)->chroma_ref_info;
+  }
+  return *slot;
+}
+
+// Returns true when ptree is a flat 4-way split: HORZ -> two VERT halves ->
+// four PARTITION_NONE leaves.
+static bool is_flat_4way_split(const PARTITION_TREE *ptree) {
+  if (ptree == NULL || ptree->partition != PARTITION_HORZ) return false;
+  for (int r = 0; r < 2; ++r) {
+    const PARTITION_TREE *const h = ptree->sub_tree[r];
+    if (h == NULL || h->partition != PARTITION_VERT) return false;
+    for (int c = 0; c < 2; ++c) {
+      if (h->sub_tree[c] == NULL ||
+          h->sub_tree[c]->partition != PARTITION_NONE) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// Allocates or refreshes a child PC_TREE node, sets its chroma ref info, and
+// accumulates its partition signaling cost for node_part.
+static PC_TREE *prepare_rd_pc_node(
+    const AV2_COMMON *cm, MACROBLOCK *x, PC_TREE **slot, PC_TREE *parent,
+    const CHROMA_REF_INFO *parent_cri, BLOCK_SIZE parent_bs,
+    PARTITION_TYPE parent_part, int idx, int mi_row, int mi_col,
+    BLOCK_SIZE bsize, REGION_TYPE region_type, PARTITION_TYPE node_part,
+    int *part_cost_acc) {
+  const MACROBLOCKD *const xd = &x->e_mbd;
+  const int ss_x = xd->plane[1].subsampling_x;
+  const int ss_y = xd->plane[1].subsampling_y;
+  if (!*slot) {
+    *slot = av2_alloc_pc_tree_node(xd->tree_type, mi_row, mi_col, cm->sb_size,
+                                   bsize, parent, parent_part, idx, idx == 1,
+                                   ss_x, ss_y);
+  }
+  PC_TREE *const node = *slot;
+  node->region_type = region_type;
+  node->partitioning = node_part;
+  set_chroma_ref_info(xd->tree_type, mi_row, mi_col, idx, bsize,
+                      &node->chroma_ref_info, parent_cri, parent_bs,
+                      parent_part, ss_x, ss_y);
+  int pcost[ALL_PARTITION_TYPES];
+  init_partition_costs(cm, x, xd->tree_type, region_type, mi_row, mi_col, ss_x,
+                       ss_y, bsize, NULL, &node->chroma_ref_info, pcost);
+  if (pcost[node_part] == INT_MAX) return NULL;
+  *part_cost_acc += pcost[node_part];
+  return node;
+}
+
+// Prepares child PC_TREE nodes and exact partition signaling costs for NONE vs.
+// a 4-way split (encoded as HORZ -> VERT, VERT). Returns false if disallowed.
+static bool setup_rd_4way_children(const AV2_COMMON *cm, ThreadData *td,
+                                   MACROBLOCK *x, int mi_row, int mi_col,
+                                   BLOCK_SIZE bsize, PC_TREE *pc_tree,
+                                   const PICK_MODE_CONTEXT *ctx_none,
+                                   PICK_MODE_CONTEXT *ctx_child[4],
+                                   int *none_part_cost, int *split_part_cost) {
+  const MACROBLOCKD *const xd = &x->e_mbd;
+  const REGION_TYPE cur_region_type = pc_tree->region_type;
+  const BLOCK_SIZE horz_bs = get_partition_subsize(bsize, PARTITION_HORZ);
+  const BLOCK_SIZE subsize = get_partition_subsize(bsize, PARTITION_SPLIT);
+  const int hbh = mi_size_high[bsize] / 2;
+  const int hbw = mi_size_wide[bsize] / 2;
+
+  int pcost[ALL_PARTITION_TYPES];
+  const REGION_TYPE parent_reg =
+      pc_tree->parent ? pc_tree->parent->region_type : INTRA_REGION;
+  init_partition_costs(cm, x, xd->tree_type, parent_reg, mi_row, mi_col,
+                       xd->plane[1].subsampling_x, xd->plane[1].subsampling_y,
+                       bsize, NULL, &ctx_none->chroma_ref_info, pcost);
+  if (pcost[PARTITION_NONE] == INT_MAX || pcost[PARTITION_HORZ] == INT_MAX) {
+    return false;
+  }
+  *none_part_cost = pcost[PARTITION_NONE];
+  *split_part_cost = pcost[PARTITION_HORZ];
+
+  for (int r = 0; r < 2; ++r) {
+    const int hr = mi_row + r * hbh;
+    PC_TREE *const h_node = prepare_rd_pc_node(
+        cm, x, &pc_tree->horizontal[cur_region_type][r], pc_tree,
+        &ctx_none->chroma_ref_info, bsize, PARTITION_HORZ, r, hr, mi_col,
+        horz_bs, cur_region_type, PARTITION_VERT, split_part_cost);
+    if (!h_node) return false;
+    for (int c = 0; c < 2; ++c) {
+      const int cc = mi_col + c * hbw;
+      PC_TREE *const c_node = prepare_rd_pc_node(
+          cm, x, &h_node->vertical[cur_region_type][c], h_node,
+          &h_node->chroma_ref_info, horz_bs, PARTITION_VERT, c, hr, cc, subsize,
+          cur_region_type, PARTITION_NONE, split_part_cost);
+      if (!c_node) return false;
+      ctx_child[(r << 1) | c] = get_or_reset_nonrd_none_pmc(
+          cm, td, xd, c_node, cur_region_type, hr, cc, subsize);
+    }
+  }
+  return true;
+}
+
+// Unified top-down RD-cost motion partition refinement for
+// motion_part_refine_rd on interior square SHARED_PART blocks:
+//  - RD merge (32x32): when VBP chose a flat 4-way split and a causal neighbor
+//    or zero MV passes the skip-floor SSE gate, compares PARTITION_NONE vs.
+//    4x 16x16 by exact RD cost with per-child early abort (early-accepting
+//    NONE when skippable or within the subpel Y+UV skip-floor SSE cap).
+//  - RD split (32x32, 16x16): when VBP chose PARTITION_NONE and the picked
+//    predictor has localized quadrant error, compares PARTITION_NONE vs. the
+//    4-way split by exact RD cost with per-child early abort.
+static bool try_rd_motion_part_refine(AV2_COMP *cpi, ThreadData *td,
+                                      TileDataEnc *tile_data, TokenExtra **tp,
+                                      int mi_row, int mi_col, BLOCK_SIZE bsize,
+                                      PARTITION_TYPE partition,
+                                      PARTITION_TREE *ptree, PC_TREE *pc_tree,
+                                      PARTITION_TREE *ptree_luma,
+                                      PICK_MODE_CONTEXT *ctx_none) {
+  AV2_COMMON *const cm = &cpi->common;
+  MACROBLOCK *const x = &td->mb;
+  MACROBLOCKD *const xd = &x->e_mbd;
+  if (ptree == NULL || xd->tree_type != SHARED_PART ||
+      x->in_chroma_split_nonrd || x->force_zeromv_skip_for_sb_nonrd == 2 ||
+      cm->features.coded_lossless || cm->features.all_lossless ||
+      cm->features.has_lossless_segment) {
+    return false;
+  }
+  if (bsize != BLOCK_32X32 && bsize != BLOCK_16X16) return false;
+  const int bs_px = block_size_wide[bsize];
+  if (mi_row * MI_SIZE + bs_px > cm->height ||
+      mi_col * MI_SIZE + bs_px > cm->width) {
+    return false;
+  }
+  const TileInfo *const tile_info = &tile_data->tile_info;
+  const BLOCK_SIZE subsize = get_partition_subsize(bsize, PARTITION_SPLIT);
+  const bool is_merge =
+      (bsize == BLOCK_32X32) && is_flat_4way_split(ptree) &&
+      nbr_mv_merge_sse_ok(cpi, tile_info, x, mi_row, mi_col, bsize,
+                          /*is_horz_sq=*/true, /*try_zero_mv=*/true);
+  const bool is_split = (partition == PARTITION_NONE) &&
+                        is_bsize_geq(subsize, x->sb_enc.min_partition_size);
+  if (!is_merge && !is_split) return false;
+
+  const int num_planes = av2_num_planes(cm);
+  const REGION_TYPE cur_region_type = pc_tree->region_type;
+
+  REF_MV_BANK pre_mv_bank;
+  const bool save_mv_bank = cm->seq_params.enable_refmvbank;
+  if (save_mv_bank) pre_mv_bank = xd->ref_mv_bank;
+  const WARP_PARAM_BANK pre_warp_bank = xd->warp_param_bank;
+
+  RD_STATS none_rdc, best_rdc;
+  av2_invalid_rd_stats(&none_rdc);
+  av2_invalid_rd_stats(&best_rdc);
+  pick_sb_modes(cpi, td, tile_data, x, mi_row, mi_col, &none_rdc,
+                cur_region_type, pc_tree->sb_root_partition_info, bsize,
+                ctx_none, best_rdc, SB_SINGLE_PASS, NULL,
+                /*skip_inter_modes_by_none_part=*/false);
+
+  const bool none_valid =
+      (none_rdc.rate < INT_MAX && none_rdc.dist < INT64_MAX);
+  if (is_merge && !none_valid) {
+    if (save_mv_bank) xd->ref_mv_bank = pre_mv_bank;
+    xd->warp_param_bank = pre_warp_bank;
+    set_split_mi_grid(cm, mi_row, mi_col, bsize);
+    return false;
+  }
+
+  bool try_split = false;
+  if (is_merge) {
+    const int64_t qstep_px =
+        av2_luma_qstep_px_nonrd(x->plane[AVM_PLANE_Y].dequant_QTX[1], xd->bd);
+    const uint64_t skip_cap =
+        ((uint64_t)bs_px * bs_px * (uint64_t)(qstep_px * qstep_px)) >> 6;
+    const bool subpel_skip_ok = (none_rdc.sse != INT64_MAX) &&
+                                ((uint64_t)(none_rdc.sse >> 4) <= skip_cap);
+    try_split = !ctx_none->skippable && !subpel_skip_ok;
+  } else if (none_valid) {
+    const MB_MODE_INFO *const mbmi = xd->mi[0];
+    const bool is_skip =
+        mbmi->skip_txfm[PLANE_TYPE_Y] || ctx_none->skippable ||
+        segfeature_active(&cm->seg, mbmi->segment_id, SEG_LVL_SKIP);
+    const int64_t whole_sse_bound =
+        (none_rdc.sse == INT64_MAX) ? INT64_MAX : (none_rdc.sse >> 4);
+    try_split = inter_luma_motion_needs_split(cpi, x, mi_row, mi_col, bsize,
+                                              whole_sse_bound, is_skip);
+  }
+
+  if (try_split) {
+    if (cpi->sf.inter_sf.prune_ref_frames >= 3) {
+      const int ref_type = av2_ref_frame_type(ctx_none->mic.ref_frame);
+      av2_update_picked_ref_frames_mask(x, ref_type, bsize, cm->mib_size,
+                                        mi_row, mi_col);
+    }
+    const int orig_rdmult = x->rdmult;
+    setup_block_rdmult(cpi, x, mi_row, mi_col, bsize, NO_AQ, NULL);
+    const int rdmult = x->rdmult;
+
+    PICK_MODE_CONTEXT *ctx_child[4];
+    int none_part_cost = 0, split_part_cost = 0;
+    const bool setup_ok = setup_rd_4way_children(
+        cm, td, x, mi_row, mi_col, bsize, pc_tree, ctx_none, ctx_child,
+        &none_part_cost, &split_part_cost);
+
+    if (setup_ok) {
+      const int64_t none_rd =
+          none_rdc.rdcost + RDCOST(rdmult, none_part_cost, 0);
+      const int hbh = mi_size_high[bsize] / 2;
+      const int hbw = mi_size_wide[bsize] / 2;
+
+      REF_MV_BANK none_mv_bank;
+      if (save_mv_bank) {
+        none_mv_bank = xd->ref_mv_bank;
+        xd->ref_mv_bank = pre_mv_bank;
+      }
+      const WARP_PARAM_BANK none_warp_bank = xd->warp_param_bank;
+      xd->warp_param_bank = pre_warp_bank;
+
+      RD_SEARCH_MACROBLOCK_CONTEXT x_ctx;
+      av2_save_context(x, &x_ctx, mi_row, mi_col, bsize, num_planes);
+      set_split_mi_grid(cm, mi_row, mi_col, bsize);
+
+      int64_t split_rd = RDCOST(rdmult, split_part_cost, 0);
+      bool split_better = split_rd < none_rd;
+      int dummy_rate;
+
+      for (int i = 0; i < 4 && split_better; ++i) {
+        const int cr = mi_row + (i >> 1) * hbh;
+        const int cc = mi_col + (i & 1) * hbw;
+        if (subsize == BLOCK_16X16 && cpi->vaq_refresh) {
+          av2_set_offsets(cpi, tile_info, x, cr, cc, subsize,
+                          &ctx_child[i]->chroma_ref_info);
+          x->mb_energy = av2_log_block_var(cpi, x, subsize
+#if CONFIG_MIXED_LOSSLESS_ENCODE
+                                           ,
+                                           cr, cc
+#endif  // CONFIG_MIXED_LOSSLESS_ENCODE
+          );
+        }
+        RD_STATS child_rdc, child_budget;
+        av2_invalid_rd_stats(&child_rdc);
+        av2_init_rd_stats(&child_budget);
+        child_budget.dist = none_rd - split_rd;
+        child_budget.rdcost = child_budget.dist;
+        pick_sb_modes(cpi, td, tile_data, x, cr, cc, &child_rdc,
+                      cur_region_type, pc_tree->sb_root_partition_info, subsize,
+                      ctx_child[i], child_budget, SB_SINGLE_PASS, NULL,
+                      /*skip_inter_modes_by_none_part=*/false);
+        if (child_rdc.rate == INT_MAX ||
+            child_rdc.rdcost >= child_budget.rdcost) {
+          split_better = false;
+          break;
+        }
+        split_rd += child_rdc.rdcost;
+        if (split_rd >= none_rd) {
+          split_better = false;
+          break;
+        }
+        if (cpi->sf.inter_sf.prune_ref_frames >= 3) {
+          const int ref_type = av2_ref_frame_type(ctx_child[i]->mic.ref_frame);
+          av2_update_picked_ref_frames_mask(x, ref_type, subsize, cm->mib_size,
+                                            cr, cc);
+        }
+        if (i < 3) {
+          encode_b(cpi, tile_data, td, tp, cr, cc, DRY_RUN_NORMAL, subsize,
+                   PARTITION_NONE, ctx_child[i], &dummy_rate);
+        }
+      }
+
+      av2_restore_context(cm, x, &x_ctx, mi_row, mi_col, bsize, num_planes);
+      x->rdmult = orig_rdmult;
+      x->reuse_inter_pred_y = 0;
+
+      if (split_better) {
+        set_split_mi_grid(cm, mi_row, mi_col, bsize);
+        if (!is_merge) {
+          assert(ptree->sub_tree[0] == NULL);
+          build_one_split_tree(cm, xd->tree_type, mi_row, mi_col, bsize, ptree,
+                               ptree_luma);
+        }
+        assert(ptree->partition == PARTITION_HORZ);
+        pc_tree->partitioning = PARTITION_HORZ;
+        for (int i = 0; i < 4; ++i) {
+          int child_rate;
+          encode_b(cpi, tile_data, td, tp, mi_row + (i >> 1) * hbh,
+                   mi_col + (i & 1) * hbw, OUTPUT_ENABLED, subsize,
+                   PARTITION_NONE, ctx_child[i], &child_rate);
+        }
+        return true;
+      }
+
+      if (save_mv_bank) xd->ref_mv_bank = none_mv_bank;
+      xd->warp_param_bank = none_warp_bank;
+    } else {
+      x->rdmult = orig_rdmult;
+    }
+  }
+
+  if (is_merge) {
+    for (int i = 0; i < 4; ++i) {
+      av2_free_ptree_recursive(ptree->sub_tree[i]);
+      ptree->sub_tree[i] = NULL;
+    }
+    ptree->partition = PARTITION_NONE;
+  }
+  pc_tree->partitioning = PARTITION_NONE;
+  int rate;
+  encode_b(cpi, tile_data, td, tp, mi_row, mi_col, OUTPUT_ENABLED, bsize,
+           PARTITION_NONE, ctx_none, &rate);
+  if (cpi->sf.inter_sf.prune_ref_frames >= 3) {
+    const int ref_type = av2_ref_frame_type(ctx_none->mic.ref_frame);
+    av2_update_picked_ref_frames_mask(x, ref_type, bsize, cm->mib_size, mi_row,
+                                      mi_col);
+  }
+  return true;
 }
 
 // Picks modes for a PARTITION_NONE block in non-RD partitioning. Returns true
@@ -3037,7 +3410,9 @@ static bool pick_none_block_nonrd_chroma(
   const bool do_split =
       !xd->lossless[mbmi->segment_id] &&
       (may_motion_split
-           ? inter_luma_motion_needs_split(cpi, x, mi_row, mi_col)
+           ? inter_luma_motion_needs_split(cpi, x, mi_row, mi_col, bsize,
+                                           x->best_pred_sse_y,
+                                           x->txfm_search_info.skip_txfm)
            : (intra_chroma_detail_needs_split(cpi, x, mi_row, mi_col, bsize) ||
               inter_chroma_residual_needs_split(cpi, x, mi_row, mi_col,
                                                 bsize)));
@@ -3130,44 +3505,8 @@ void av2_nonrd_use_partition(AV2_COMP *cpi, ThreadData *td,
   else
     pc_tree->region_type = INTRA_REGION;
   REGION_TYPE cur_region_type = pc_tree->region_type;
-  if (is_inter_sdp_chroma(cm, cur_region_type, x->e_mbd.tree_type)) {
-    if (pc_tree->none_chroma == NULL) {
-      pc_tree->none_chroma =
-          av2_alloc_pmc(cm, xd->tree_type, mi_row, mi_col, bsize, pc_tree,
-                        PARTITION_NONE, 0, ss_x, ss_y, &td->shared_coeff_buf);
-    } else {
-      av2_reset_pmc(pc_tree->none_chroma);
-      set_chroma_ref_info(
-          xd->tree_type, mi_row, mi_col, 0, bsize,
-          &pc_tree->none_chroma->chroma_ref_info,
-          pc_tree->parent ? &pc_tree->parent->chroma_ref_info : NULL,
-          pc_tree->parent ? pc_tree->parent->block_size : BLOCK_INVALID,
-          PARTITION_NONE, ss_x, ss_y);
-      pc_tree->none_chroma->mic.chroma_ref_info =
-          pc_tree->none_chroma->chroma_ref_info;
-    }
-  } else {
-    if (pc_tree->none[cur_region_type] == NULL) {
-      pc_tree->none[cur_region_type] =
-          av2_alloc_pmc(cm, xd->tree_type, mi_row, mi_col, bsize, pc_tree,
-                        PARTITION_NONE, 0, ss_x, ss_y, &td->shared_coeff_buf);
-    } else {
-      av2_reset_pmc(pc_tree->none[cur_region_type]);
-      set_chroma_ref_info(
-          xd->tree_type, mi_row, mi_col, 0, bsize,
-          &pc_tree->none[cur_region_type]->chroma_ref_info,
-          pc_tree->parent ? &pc_tree->parent->chroma_ref_info : NULL,
-          pc_tree->parent ? pc_tree->parent->block_size : BLOCK_INVALID,
-          PARTITION_NONE, ss_x, ss_y);
-      pc_tree->none[cur_region_type]->mic.chroma_ref_info =
-          pc_tree->none[cur_region_type]->chroma_ref_info;
-    }
-  }
-
-  PICK_MODE_CONTEXT *ctx_none =
-      is_inter_sdp_chroma(cm, cur_region_type, x->e_mbd.tree_type)
-          ? pc_tree->none_chroma
-          : pc_tree->none[pc_tree->region_type];
+  PICK_MODE_CONTEXT *ctx_none = get_or_reset_nonrd_none_pmc(
+      cm, td, xd, pc_tree, cur_region_type, mi_row, mi_col, bsize);
 
   pc_tree->partitioning = partition;
 
@@ -3203,6 +3542,13 @@ void av2_nonrd_use_partition(AV2_COMP *cpi, ThreadData *td,
                            : 0) |
         is_cfl_allowed_for_sdp(cm, xd, ptree_luma, partition, bsize);
     ptree->is_cfl_allowed_for_this_chroma_partition = CFL_DISALLOWED_FOR_CHROMA;
+  }
+
+  if (cpi->sf.rt_sf.motion_part_refine_rd &&
+      try_rd_motion_part_refine(cpi, td, tile_data, tp, mi_row, mi_col, bsize,
+                                partition, ptree, pc_tree, ptree_luma,
+                                ctx_none)) {
+    return;
   }
 
   switch (partition) {
